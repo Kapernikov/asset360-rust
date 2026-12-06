@@ -1337,6 +1337,20 @@ pub fn refined_plan_text(
     schema: &linkml_schemaview::schemaview::SchemaView,
     dataset: &DatasetSpec,
 ) -> Result<String, String> {
+    let (plan, visible, _parsed) = refined_plan_for(query, schema, dataset)?;
+    Ok(with_declined(&plan, schema, &visible))
+}
+
+/// The shared prelude of the two plan printouts: everything
+/// [`refined_plan_text`] and [`pretty_plan_text`] do before either renders,
+/// so the two cannot plan two different plans. Returns the refined tree, the
+/// dataset its patterns were read under, and the canonicalised query the
+/// pipeline actually refined.
+fn refined_plan_for(
+    query: &Query,
+    schema: &linkml_schemaview::schemaview::SchemaView,
+    dataset: &DatasetSpec,
+) -> Result<(crate::sparql_refine::Plan, DatasetSpec, Query), String> {
     let mut parsed = query.clone();
     // The pass production runs before it reads anything (see
     // `plan_query_refined`): the aliases are settled and what
@@ -1375,7 +1389,40 @@ pub fn refined_plan_text(
         rules.iter().map(|rule| rule.as_ref()).collect();
     let mut plan = naive;
     crate::sparql_rules::refine(&mut plan, &borrowed).map_err(|failure| failure.to_string())?;
-    Ok(with_declined(&plan, schema, &visible))
+    // `rules` borrows `visible`, and the prelude hands `visible` to its
+    // callers; drop the borrow with the rules that needed it.
+    drop(borrowed);
+    drop(rules);
+    Ok((plan, visible, parsed))
+}
+
+/// The refined plan as one page a human reads: the verdict first, then the
+/// plan as a tree with an executor tag per node, then the obligation roll-up
+/// and the declined rules.
+///
+/// The same plan [`refined_plan_text`] prints; the difference is the
+/// arrangement. That printout is the design's ledger -- nodes in build order,
+/// every obligation beside the node that claims it, complete because anything
+/// absent from it is absent from the plan. This one is for the reader who
+/// wants the three questions a plan is opened to answer: who answers what
+/// (the verdict), where the SQL/engine cut falls (the tags inside the tree),
+/// and whether the ledger balances (one line).
+pub fn pretty_plan_text(
+    query: &Query,
+    schema: &linkml_schemaview::schemaview::SchemaView,
+    dataset: &DatasetSpec,
+) -> Result<String, String> {
+    let (plan, visible, parsed) = refined_plan_for(query, schema, dataset)?;
+    // The verdict is the pipeline's own, read off the artifact it returns, so
+    // the sentence and the route the endpoint takes cannot disagree.
+    let execution =
+        plan_query_refined(&parsed, schema, dataset, Finishing::Rows).map_err(|e| e.to_string())?;
+    let declined = crate::sparql_rules::declined(&plan, schema, &visible);
+    Ok(crate::sparql_plan_pretty::render(
+        &plan,
+        &execution.refinement,
+        &declined,
+    ))
 }
 
 /// A refined plan's printout with its `declined` section: every rule whose

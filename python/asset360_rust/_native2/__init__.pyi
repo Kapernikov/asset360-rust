@@ -118,6 +118,7 @@ __all__ = [
     "naive_plan_text",
     "patch",
     "plan_query_refined",
+    "pretty_plan_text",
     "refined_plan_text",
     "sparql_execute",
     "sparql_execute_plan",
@@ -7880,6 +7881,33 @@ def plan_query_refined(query: builtins.str, schema_view: SchemaView, dataset: Da
         ValueError: the query does not parse, is an update, cannot be
             scoped at all, or reads more than one data graph (the message
             opens ``cross_data_graph``).
+    """
+
+def pretty_plan_text(query: builtins.str, schema_view: SchemaView, dataset: DatasetSpec) -> builtins.str:
+    r"""
+    The same refined plan as :func:`refined_plan_text`, arranged for a reader
+    instead of for the design's ledger: the verdict first, then the plan as a
+    tree with an executor tag per node, then the obligation roll-up.
+    
+    Where :func:`refined_plan_text` prints nodes in the order they were built
+    and lists every obligation beside the node that claims it, this prints the
+    tree a reader follows — scans as leaves, the operators above them as
+    branches — tags each node `▦ sql` or `⚙ engine` in a fixed column so the
+    SQL/engine cut is visible inside the tree, and closes with one ledger line
+    (`obligations n / n discharged`) and the declined rules when there are any.
+    
+    Args:
+        query: SPARQL query string.
+        schema_view: The LinkML schema.
+        dataset: The :class:`DatasetSpec` the endpoint serves. Same parameter
+            and same reason as :func:`refined_plan_text`: the plan printed is
+            the one production builds only for the dataset production serves.
+    
+    Returns:
+        str: the plan, one page: header, verdict, tree, ledger.
+    
+    Raises:
+        ValueError: the query does not parse or cannot be represented.
     """
 
 def refined_plan_text(query: builtins.str, schema_view: SchemaView, dataset: DatasetSpec) -> builtins.str:
