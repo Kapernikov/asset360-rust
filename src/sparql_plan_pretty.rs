@@ -12,8 +12,8 @@
 //!   is the first question a plan is opened to answer;
 //! * the **tree**, not the index order: scans as leaves, the operators above
 //!   them as branches, so a join's two sides sit under the join;
-//! * an **executor tag** per node (`▦ sql` / `⚙ engine`) in a fixed column,
-//!   which makes the SQL/engine cut visible inside the tree instead of
+//! * an **executor tag** per node (`▦ sql` / `⚙ engine`) beginning in a fixed
+//!   column, so the SQL/engine cut is a straight line down the tree instead of
 //!   scattered as `[S]`/`[E]`;
 //! * a **ledger** line: how many obligations were discharged and what, if
 //!   anything, is left — the roll-up of the per-node claims, stated once;
@@ -47,42 +47,84 @@ pub(crate) fn render(
     plan: &Plan,
     refinement: &Refinement,
     declined: &[(&'static str, NodeId, String)],
+    refusal: Option<&str>,
 ) -> String {
     let mut out = String::new();
-    header(plan, refinement, &mut out);
-    verdict(refinement, &mut out);
-    tree(plan, &mut out);
+    header(plan, refinement, refusal, &mut out);
+    verdict(plan, refinement, refusal, &mut out);
+    tree(plan, executed(refinement, refusal), &mut out);
     ledger(plan, &mut out);
-    declined_section(declined, &mut out);
+    declined_section(plan, declined, &mut out);
     out
+}
+
+/// Whether production runs this tree. A refinement that declined, or a refusal
+/// after refinement, leaves the tree as the plan the rules derived -- not as
+/// what answers -- and the page says so.
+fn executed(refinement: &Refinement, refusal: Option<&str>) -> bool {
+    refusal.is_none() && !matches!(refinement, Refinement::Fallback { .. })
 }
 
 // ---------------------------------------------------------------------------
 // Header and verdict
 // ---------------------------------------------------------------------------
 
-fn header(plan: &Plan, refinement: &Refinement, out: &mut String) {
+fn header(plan: &Plan, refinement: &Refinement, refusal: Option<&str>, out: &mut String) {
     let subject = match &plan.form {
-        QueryForm::Select => match &plan.nodes[plan.nodes.len() - 1].op {
-            PlanOp::Project { vars, .. } | PlanOp::Describe { vars, .. } => format!(
-                "SELECT {}",
-                vars.iter()
-                    .map(|var| format!("?{var}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            _ => "SELECT".to_owned(),
-        },
+        QueryForm::Select => projection(plan, "SELECT"),
+        QueryForm::Describe => projection(plan, "DESCRIBE"),
         form => form.as_str().to_owned(),
     };
-    let route = route_tag(refinement);
+    let route = match refusal {
+        Some(refusal) if refusal.starts_with("Answered by the schema-graph route") => "schema",
+        Some(_) => "refused",
+        None => route_tag(refinement),
+    };
     let pad = " ".repeat(
         TAG_COLUMN
-            .saturating_sub(subject.len() + "route: ".len())
+            .saturating_sub(subject.chars().count() + "route: ".len())
             .max(1),
     );
-    let _ = writeln!(out, " {subject}{pad}route: {route}");
-    let _ = writeln!(out, "{}", "═".repeat(TAG_COLUMN));
+    let line = format!(" {subject}{pad}route: {route}");
+    let _ = writeln!(out, "{line}");
+    // The rule is at least as wide as the header, so a long projection does
+    // not run past it.
+    let _ = writeln!(out, "{}", "═".repeat(TAG_COLUMN.max(line.chars().count())));
+}
+
+/// The projection in the header: the first `Project` below whatever wraps the
+/// root -- a `LIMIT` or a `DISTINCT` puts a `Slice`, a `Distinct` or a
+/// `Reduced` there -- or the bare word when no projection is in sight.
+fn projection(plan: &Plan, word: &str) -> String {
+    let mut id = match plan.nodes.len().checked_sub(1) {
+        Some(id) => id,
+        None => return word.to_owned(),
+    };
+    loop {
+        match &plan.nodes[id].op {
+            PlanOp::Project { vars, .. } | PlanOp::Describe { vars, .. } => {
+                return format!(
+                    "{} {}",
+                    word,
+                    vars.iter()
+                        .map(|var| format!("?{var}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+            PlanOp::Slice { .. }
+            | PlanOp::Distinct { .. }
+            | PlanOp::Reduced { .. }
+            | PlanOp::Sort { .. } => {
+                let mut inputs = plan.nodes[id].op.input_ids();
+                match inputs.next() {
+                    Some(next) => id = next,
+                    None => return word.to_owned(),
+                }
+            }
+            _ => return word.to_owned(),
+        }
+    }
 }
 
 /// The one word for the right of the header: which of the pipeline's outcomes
@@ -99,25 +141,66 @@ fn route_tag(refinement: &Refinement) -> &'static str {
 /// The verdict, in one sentence: who answers what. The pipeline's own note is
 /// already a sentence and is used as-is where there is one; the two cases
 /// without one get the shape stated plainly.
-fn verdict(refinement: &Refinement, out: &mut String) {
-    let sentence = match refinement {
-        Refinement::UsedAlone(note) => capitalize(
-            note,
-            "SQL answers the whole query; the engine is never involved.",
-        ),
-        Refinement::UsedRows(note) => capitalize(
-            note,
-            "SQL answers every data read; the engine finishes over its rows.",
-        ),
-        Refinement::Used(why) => match why {
-            Some(why) => format!("SQL fetches the rows; the engine finishes the query — {why}"),
-            None => "SQL fetches the rows; the engine finishes the query.".to_owned(),
+fn verdict(plan: &Plan, refinement: &Refinement, refusal: Option<&str>, out: &mut String) {
+    let sentence = match refusal {
+        Some(refusal) => (*refusal).to_owned(),
+        None => match refinement {
+            Refinement::UsedAlone(note) => capitalize(
+                note,
+                "SQL answers the whole query; the engine is never involved.",
+            ),
+            Refinement::UsedRows(note) => capitalize(
+                note,
+                "SQL answers every data read; the engine finishes over its rows.",
+            ),
+            Refinement::Used(why) => match why {
+                Some(why) => format!("SQL fetches the rows; the engine finishes the query — {why}"),
+                None => "SQL fetches the rows; the engine finishes the query.".to_owned(),
+            },
+            Refinement::Fallback { why, .. } => {
+                format!("Refinement declined — the engine answers over the scoper's fetch — {why}")
+            }
         },
-        Refinement::Fallback { why, .. } => {
-            format!("Refinement declined — the engine answers over the scoper's fetch — {why}")
-        }
     };
+    // The pipeline's notes name nodes by id and the tree carries none, so
+    // every `n4` in a sentence becomes the label its tree line carries.
+    let sentence = rewrite_node_ids(plan, &sentence);
     let _ = writeln!(out, " verdict   {sentence}\n");
+}
+
+/// Resolve every standalone `n<id>` in `text` to the label `id`'s tree line
+/// carries; an id the plan does not have stays as it was written.
+fn rewrite_node_ids(plan: &Plan, text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let standalone = chars[i] == 'n'
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'));
+        if !standalone {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        let mut id = 0usize;
+        while end < chars.len() && chars[end].is_ascii_digit() {
+            id = id * 10 + (chars[end] as u32 - '0' as u32) as usize;
+            end += 1;
+        }
+        if plan.nodes.get(id).is_some() {
+            let (label, _) = node_label(plan, id);
+            out.push_str(&label);
+        } else {
+            out.push('n');
+            let digits: String = chars[i + 1..end].iter().collect();
+            out.push_str(&digits);
+        }
+        i = end;
+    }
+    out
 }
 
 fn capitalize(text: &str, fallback: &str) -> String {
@@ -133,9 +216,19 @@ fn capitalize(text: &str, fallback: &str) -> String {
 // The tree
 // ---------------------------------------------------------------------------
 
-fn tree(plan: &Plan, out: &mut String) {
-    let _ = writeln!(out, " plan");
-    let root = plan.nodes.len() - 1;
+fn tree(plan: &Plan, executed: bool, out: &mut String) {
+    if executed {
+        let _ = writeln!(out, " plan");
+    } else {
+        let _ = writeln!(
+            out,
+            " plan  (refined; not executed — production answers over the scoper's fetch)"
+        );
+    }
+    let root = match plan.nodes.len().checked_sub(1) {
+        Some(root) => root,
+        None => return,
+    };
     render_node(plan, root, "  ", None, out);
 }
 
@@ -154,11 +247,11 @@ fn render_node(plan: &Plan, id: NodeId, indent: &str, last: Option<bool>, out: &
         Some(true) => "└─ ",
         Some(false) => "├─ ",
     };
-    let total = indent.chars().count()
-        + connector.chars().count()
-        + label.chars().count()
-        + tag.chars().count();
-    let pad = " ".repeat(TAG_COLUMN.saturating_sub(total).max(2));
+    // The tag begins in the fixed column, so the cut between the SQL subplan
+    // and the engine's is a straight line down the tree; a label too long for
+    // the column pushes its tag along.
+    let prefix = indent.chars().count() + connector.chars().count() + label.chars().count();
+    let pad = " ".repeat(TAG_COLUMN.saturating_sub(prefix).max(1));
     let _ = writeln!(out, "{indent}{connector}{label}{pad}{tag}");
     let child_indent = match last {
         None => "  ",
@@ -199,8 +292,11 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
             ..
         } => {
             let mut label = format!("scan {}", crate::sparql_plan::shorten(class_uri));
-            if classes.iter().any(|class| class != class_uri) {
-                label.push_str(" (+ subclasses)");
+            let extra = classes.iter().filter(|class| *class != class_uri).count();
+            if extra > 0 {
+                // Under `IS_A_AND_MIXINS` the extra classes are mixin users
+                // too, so the count says what is there, not what it is.
+                label.push_str(&format!(" (+ {extra} classes)"));
             }
             let _ = write!(label, " → ?{star_var}");
             if !identifier_values.is_empty() {
@@ -367,8 +463,8 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
             ),
             Vec::new(),
         ),
-        PlanOp::Values { variables, rows } => (
-            format!(
+        PlanOp::Values { variables, rows } => {
+            let mut label = format!(
                 "values {} × {} row(s)",
                 variables
                     .iter()
@@ -376,9 +472,14 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
                     .collect::<Vec<_>>()
                     .join(" "),
                 rows.len()
-            ),
-            Vec::new(),
-        ),
+            );
+            // The lowering's own account of the table: alias, key, and the
+            // rows it kept and dropped.
+            if let Some(note) = crate::sparql_constant::lowered_note(plan, id) {
+                label.push_str(&format!("  {note}"));
+            }
+            (label, Vec::new())
+        }
         PlanOp::Construct { template, .. } => (
             format!("construct {} triple(s) in template", template.len()),
             Vec::new(),
@@ -426,7 +527,8 @@ fn join_label(
 
 fn edge_text(reference: Option<&ReferenceEdge>, key: Option<&JoinKey>) -> String {
     match (reference, key) {
-        (Some(edge), _) => format!(" via ?{}.{}", edge.holder, edge.slot),
+        (Some(edge), Some(key)) => format!(" via ?{}.{} by {key}", edge.holder, edge.slot),
+        (Some(edge), None) => format!(" via ?{}.{}", edge.holder, edge.slot),
         (None, Some(key)) => format!(" by {key}"),
         (None, None) => String::new(),
     }
@@ -438,7 +540,9 @@ fn edge_text(reference: Option<&ReferenceEdge>, key: Option<&JoinKey>) -> String
 
 fn ledger(plan: &Plan, out: &mut String) {
     let total = plan.obligations.len();
-    let discharged = total - plan.residual.len();
+    // Saturating: an obligation id the ledger does not have must not panic a
+    // renderer whose whole job is to be read.
+    let discharged = total.saturating_sub(plan.residual.len());
     if plan.residual.is_empty() {
         let _ = writeln!(
             out,
@@ -452,19 +556,30 @@ fn ledger(plan: &Plan, out: &mut String) {
     );
     let _ = writeln!(out, "           residual");
     for id in &plan.residual {
-        if let Some(obligation) = plan.obligations.get(*id) {
-            let _ = writeln!(out, "             o{id}  {obligation}");
+        match plan.obligations.get(*id) {
+            Some(obligation) => {
+                let _ = writeln!(out, "             o{id}  {obligation}");
+            }
+            None => {
+                let _ = writeln!(out, "             o{id}  (not in the ledger)");
+            }
         }
     }
 }
 
-fn declined_section(declined: &[(&'static str, NodeId, String)], out: &mut String) {
+fn declined_section(plan: &Plan, declined: &[(&'static str, NodeId, String)], out: &mut String) {
     if declined.is_empty() {
         return;
     }
     let _ = writeln!(out, "\n declined");
     for (rule, node, why) in declined {
-        let _ = writeln!(out, "   {rule}  n{node}  {why}");
+        // The node by the label its tree line carries, not by an id the tree
+        // never shows.
+        let label = match plan.nodes.get(*node) {
+            Some(_) => node_label(plan, *node).0,
+            None => format!("n{node}"),
+        };
+        let _ = writeln!(out, "   {rule}  {label}  {why}");
     }
 }
 
@@ -534,10 +649,38 @@ classes:
         assert!(text.contains("⋈"), "{text}");
         assert!(text.contains("▦ sql"), "{text}");
         assert!(text.contains("⚙ engine"), "{text}");
+        // The route word is the pipeline's own: the statement's rows, the
+        // engine's finish.
+        assert!(text.contains("route: rows"), "{text}");
+        // The tags begin in the fixed column, straight down the tree; a label
+        // too long for the column pushes its tag along, never pulls it back.
+        let mut starts = Vec::new();
+        for line in text.lines() {
+            for tag in ["▦ sql", "⚙ engine"] {
+                if let Some(at) = line.find(tag) {
+                    starts.push(at);
+                }
+            }
+        }
+        assert!(!starts.is_empty(), "{text}");
+        assert_eq!(
+            starts.iter().min().copied(),
+            Some(super::TAG_COLUMN),
+            "{text}"
+        );
+        assert!(starts.iter().all(|at| *at >= super::TAG_COLUMN), "{text}");
         assert!(
             text.contains("ledger    obligations 5 / 5 discharged"),
             "{text}"
         );
+        // An equality join between two stars does not lower to one statement:
+        // the tree is the plan the rules derived, refined but not executed,
+        // and says so.
+        let fallback = pretty(
+            "SELECT ?t ?l WHERE { ?t a asset360:Track ; asset360:name ?n . ?l a asset360:Line ; asset360:name ?n }",
+        );
+        assert!(fallback.contains("route: fallback"), "{fallback}");
+        assert!(fallback.contains("not executed"), "{fallback}");
         // The scan's reads hang under the scan, slot by slot.
         assert!(text.contains("hasLength ⟶ ?len"), "{text}");
         assert!(text.contains("refersToLine ⟶ ?line"), "{text}");
@@ -554,6 +697,21 @@ classes:
             text.contains("ledger    obligations 2 / 2 discharged"),
             "{text}"
         );
+        // A wrapper over the projection does not hide it from the header.
+        let limited = pretty(
+            "SELECT DISTINCT ?s ?name WHERE { ?s a asset360:Track ; asset360:name ?name } LIMIT 5",
+        );
+        assert!(limited.contains("SELECT ?s ?name"), "{limited}");
+        // An ASK carries its form, not a projection.
+        let ask = pretty("ASK { ?s a asset360:Track }");
+        assert!(ask.contains("ASK"), "{ask}");
+        // A query with no record scope is a sentence, not an error: the
+        // schema-graph route answers it.
+        let unscoped = pretty(
+            "SELECT ?c WHERE { GRAPH <urn:graph:schema> { ?c rdfs:subClassOf asset360:Asset } }",
+        );
+        assert!(unscoped.contains("schema-graph route"), "{unscoped}");
+        assert!(unscoped.contains("route: schema"), "{unscoped}");
     }
 
     /// A union is fetched, not answered: the tree still shows the SQL lane.
@@ -563,6 +721,7 @@ classes:
             pretty("SELECT ?s WHERE { { ?s a asset360:Track } UNION { ?s a asset360:Line } }");
         assert!(text.contains("▦ sql"), "{text}");
         assert!(text.contains("union"), "{text}");
+        assert!(text.contains("route: fetch"), "{text}");
     }
 
     /// The aggregate shape: the group line carries keys and measures.

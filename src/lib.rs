@@ -4358,7 +4358,8 @@ fn py_refined_plan_text(
 ///         the one production builds only for the dataset production serves.
 ///
 /// Returns:
-///     str: the plan, one page: header, verdict, tree, ledger.
+///     str: the plan, one page: header, verdict, tree, ledger, and the
+///     declined rules when there are any.
 ///
 /// Raises:
 ///     ValueError: the query does not parse or cannot be represented.

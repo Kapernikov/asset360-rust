@@ -1337,7 +1337,7 @@ pub fn refined_plan_text(
     schema: &linkml_schemaview::schemaview::SchemaView,
     dataset: &DatasetSpec,
 ) -> Result<String, String> {
-    let (plan, visible, _parsed) = refined_plan_for(query, schema, dataset)?;
+    let (plan, visible, _parsed, _execution) = refined_plan_for(query, schema, dataset)?;
     Ok(with_declined(&plan, schema, &visible))
 }
 
@@ -1350,7 +1350,15 @@ fn refined_plan_for(
     query: &Query,
     schema: &linkml_schemaview::schemaview::SchemaView,
     dataset: &DatasetSpec,
-) -> Result<(crate::sparql_refine::Plan, DatasetSpec, Query), String> {
+) -> Result<
+    (
+        crate::sparql_refine::Plan,
+        DatasetSpec,
+        Query,
+        Result<ExecutionPlan, String>,
+    ),
+    String,
+> {
     let mut parsed = query.clone();
     // The pass production runs before it reads anything (see
     // `plan_query_refined`): the aliases are settled and what
@@ -1379,10 +1387,19 @@ fn refined_plan_for(
         Err(refusal) => return Err(refusal.to_string()),
     }
     let naive = crate::sparql_refine::naive_plan(&parsed, dataset).map_err(|e| e.to_string())?;
-    // The plan production builds: with the lifts when they reach the rows
-    // route, without them otherwise (see `plan_query_refined`).
-    let lifts = plan_query_refined(&parsed, schema, dataset, Finishing::Rows)
-        .is_ok_and(|plan| matches!(plan.refinement, Refinement::UsedRows(_)));
+    // The plan production builds, as the one artifact it is: with the lifts
+    // when they reach the rows route or settle as a statement of their own,
+    // without them otherwise (see `plan_query_refined`). The same call is the
+    // verdict the pretty printout reads, so the tree and the sentence cannot
+    // come from two plans.
+    let execution =
+        plan_query_refined(&parsed, schema, dataset, Finishing::Rows).map_err(|e| e.to_string());
+    let lifts = execution.as_ref().ok().is_some_and(|plan| {
+        matches!(
+            plan.refinement,
+            Refinement::UsedRows(_) | Refinement::UsedAlone(_)
+        )
+    });
     let visible = dataset.read_by(&parsed);
     let rules = refine_rules(schema, &visible, lifts);
     let borrowed: Vec<&dyn crate::sparql_rules::Rule> =
@@ -1393,7 +1410,7 @@ fn refined_plan_for(
     // callers; drop the borrow with the rules that needed it.
     drop(borrowed);
     drop(rules);
-    Ok((plan, visible, parsed))
+    Ok((plan, visible, parsed, execution))
 }
 
 /// The refined plan as one page a human reads: the verdict first, then the
@@ -1412,16 +1429,39 @@ pub fn pretty_plan_text(
     schema: &linkml_schemaview::schemaview::SchemaView,
     dataset: &DatasetSpec,
 ) -> Result<String, String> {
-    let (plan, visible, parsed) = refined_plan_for(query, schema, dataset)?;
+    let (plan, visible, _parsed, execution) = refined_plan_for(query, schema, dataset)?;
     // The verdict is the pipeline's own, read off the artifact it returns, so
-    // the sentence and the route the endpoint takes cannot disagree.
-    let execution =
-        plan_query_refined(&parsed, schema, dataset, Finishing::Rows).map_err(|e| e.to_string())?;
+    // the sentence and the route the endpoint takes cannot disagree. A refusal
+    // after refinement -- an unscoped query, a recorded star the refined plan
+    // did not type -- is a sentence of its own and not an error: the tree is
+    // still the plan the rules derived, and saying what became of it is the
+    // point of the page.
+    let (refinement, refusal) = match execution {
+        Ok(execution) => (execution.refinement, None),
+        Err(why) => {
+            let refusal = if why.starts_with("Query is unscoped") {
+                format!("Answered by the schema-graph route — the query scopes no record — {why}")
+            } else {
+                format!("Refused by the pipeline — {why}")
+            };
+            (
+                Refinement::Fallback {
+                    why: refusal.clone(),
+                    narrowings: Box::new(KeptNarrowings {
+                        kept: Vec::new(),
+                        refused: Vec::new(),
+                    }),
+                },
+                Some(refusal),
+            )
+        }
+    };
     let declined = crate::sparql_rules::declined(&plan, schema, &visible);
     Ok(crate::sparql_plan_pretty::render(
         &plan,
-        &execution.refinement,
+        &refinement,
         &declined,
+        refusal.as_deref(),
     ))
 }
 
