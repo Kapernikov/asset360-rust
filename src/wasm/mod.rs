@@ -986,6 +986,20 @@ impl LinkMLInstanceHandle {
         let options: TurtleOptions = if options.is_undefined() || options.is_null() {
             TurtleOptions::default()
         } else {
+            // serde_wasm_bindgen hands the deserializer only the fields the
+            // struct knows about, so `deny_unknown_fields` never fires for a
+            // plain object; reject unknown keys here instead.
+            const KNOWN_KEYS: [&str; 2] = ["skolem", "inference"];
+            let keys = js_sys::Reflect::own_keys(&options)
+                .map_err(|_| JsValue::from_str("invalid toTurtle options: expected an object"))?;
+            for i in 0..keys.length() {
+                let key = keys.get(i).as_string().unwrap_or_default();
+                if !KNOWN_KEYS.contains(&key.as_str()) {
+                    return Err(JsValue::from_str(&format!(
+                        "invalid toTurtle options: unknown field `{key}`"
+                    )));
+                }
+            }
             serde_wasm_bindgen::from_value(options)
                 .map_err(|e| JsValue::from_str(&format!("invalid toTurtle options: {e}")))?
         };
