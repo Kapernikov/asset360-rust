@@ -27,7 +27,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::sparql_plan::Refinement;
 use crate::sparql_refine::{
-    Executor, JoinKey, NodeId, Plan, PlanOp, QueryForm, ReferenceEdge, SlotPresence,
+    Executor, Expr, JoinKey, NodeId, Plan, PlanOp, QueryForm, ReferenceEdge, SlotPresence,
 };
 
 /// The column the executor tag sits in, so tags form a straight line down the
@@ -35,6 +35,10 @@ use crate::sparql_refine::{
 /// glance. Labels longer than the column push their tag along; nothing is
 /// truncated.
 const TAG_COLUMN: usize = 72;
+
+/// The most candidates a filter's `IN` list prints on its own line; a longer
+/// list prints one value a line under the filter.
+const IN_INLINE: usize = 3;
 
 /// The width the verdict wraps at. The pipeline's notes are sentences and stay
 /// one sentence, but a 200-character line is a wall, not a page.
@@ -504,7 +508,20 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
         ),
         PlanOp::Union { .. } => ("∪ union".to_owned(), Vec::new()),
         PlanOp::Minus { .. } => ("∖ minus".to_owned(), Vec::new()),
-        PlanOp::Filter { condition, .. } => (format!("filter {condition}"), Vec::new()),
+        PlanOp::Filter { condition, .. } => match condition {
+            // A membership test the rules built from a schema table can list
+            // dozens of IRIs; on one line that is a wall. Past a handful, the
+            // label says how many and the values hang under it, one a line,
+            // the way a scan's slots do. Nothing is dropped.
+            Expr::In { value, candidates } if candidates.len() > IN_INLINE => (
+                format!("filter ({value} IN {} values)", candidates.len()),
+                candidates
+                    .iter()
+                    .map(|candidate| crate::sparql_plan::shorten(&candidate.to_string()))
+                    .collect(),
+            ),
+            _ => (format!("filter {condition}"), Vec::new()),
+        },
         PlanOp::Bind { var, expr, .. } => (format!("bind ?{var} ← {expr}"), Vec::new()),
         PlanOp::Group {
             keys,

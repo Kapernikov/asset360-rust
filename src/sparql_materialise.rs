@@ -1399,6 +1399,31 @@ mod tests {
             plan.contains("filter CONTAINS(?code, ?id)"),
             "the filter stays where the engine can evaluate it:\n{plan}"
         );
+        // The narrowing the schema table made is a long membership test: the
+        // label counts the values and they hang under it, one a line, so no
+        // line of the printout is a wall of IRIs.
+        let lines: Vec<&str> = plan.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| {
+                line.contains("filter (?s.signalType IN ") && line.contains(" values)")
+            })
+            .unwrap_or_else(|| panic!("the membership test counts its values:\n{plan}"));
+        assert!(
+            lines[at + 1]
+                .trim_start_matches([' ', '│'])
+                .starts_with('<')
+                || lines[at + 1].contains("asset360:"),
+            "the values hang under the filter:\n{plan}"
+        );
+        assert!(
+            plan.contains("asset360:SignalRegime#CVT"),
+            "a value under the filter, shortened:\n{plan}"
+        );
+        assert!(
+            lines.iter().all(|line| line.chars().count() < 160),
+            "no line is a wall:\n{plan}"
+        );
     }
 
     /// An instance query pays nothing: no `GRAPH` node names the schema graph,
