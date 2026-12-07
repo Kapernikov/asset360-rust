@@ -118,7 +118,6 @@ __all__ = [
     "naive_plan_text",
     "patch",
     "plan_query_refined",
-    "pretty_plan_text",
     "refined_plan_text",
     "sparql_execute",
     "sparql_execute_plan",
@@ -7827,7 +7826,9 @@ def naive_plan_text(query: builtins.str, dataset: DatasetSpec) -> builtins.str:
         dataset: The :class:`DatasetSpec` the endpoint serves.
     
     Returns:
-        str: the plan, one line per node, with the obligation ledger.
+        str: the plan as a tree (scans and matches as leaves, each node tagged
+        with its executor and the obligations it discharges), then the
+        obligations. The same printout :func:`refined_plan_text` gives its plan.
     
     Raises:
         ValueError: the query does not parse or cannot be represented.
@@ -7883,42 +7884,16 @@ def plan_query_refined(query: builtins.str, schema_view: SchemaView, dataset: Da
             opens ``cross_data_graph``).
     """
 
-def pretty_plan_text(query: builtins.str, schema_view: SchemaView, dataset: DatasetSpec) -> builtins.str:
-    r"""
-    The same refined plan as :func:`refined_plan_text`, arranged for a reader
-    instead of for the design's ledger: the verdict first, then the plan as a
-    tree with an executor tag per node, then the obligation roll-up.
-    
-    Where :func:`refined_plan_text` prints nodes in the order they were built
-    and lists every obligation beside the node that claims it, this prints the
-    tree a reader follows — scans as leaves, the operators above them as
-    branches — tags each node `▦ sql` or `⚙ engine` in a fixed column so the
-    SQL/engine cut is visible inside the tree, and closes with one ledger line
-    (`obligations n / n discharged`) and the declined rules when there are any.
-    
-    Args:
-        query: SPARQL query string.
-        schema_view: The LinkML schema.
-        dataset: The :class:`DatasetSpec` the endpoint serves. Same parameter
-            and same reason as :func:`refined_plan_text`: the plan printed is
-            the one production builds only for the dataset production serves.
-    
-    Returns:
-        str: the plan, one page: header, verdict, tree, ledger, and the
-        declined rules when there are any.
-    
-    Raises:
-        ValueError: the query does not parse or cannot be represented.
-    """
-
 def refined_plan_text(query: builtins.str, schema_view: SchemaView, dataset: DatasetSpec) -> builtins.str:
     r"""
-    The refined plan for a query, as the text the Rust tests print.
+    The refined plan for a query, with what the pipeline decided to do with it.
     
     Diagnostics, and the one thing the `ExecutionPlan` artifact cannot show: on
     a fallback the artifact carries the scoper's operators, so the plan that was
-    rejected leaves no trace beyond `refinement_reason`. This is that plan, and
-    its `declined` section names the rule that did not fire and why.
+    rejected leaves no trace beyond `refinement_reason`. This is that plan, the
+    verdict beside it, and a `declined` section naming the rules that did not
+    fire and why. A query the pipeline refuses after refinement prints its
+    plan with the refusal as the verdict, rather than raising.
     
     Args:
         query: SPARQL query string.
@@ -7928,10 +7903,13 @@ def refined_plan_text(query: builtins.str, schema_view: SchemaView, dataset: Dat
             production serves.
     
     Returns:
-        str: the plan, one line per node, with the obligation ledger.
+        str: one page: the route and the verdict, the plan in the same tree
+        :func:`naive_plan_text` prints, and the declined rules when there are
+        any.
     
     Raises:
-        ValueError: the query does not parse or cannot be represented.
+        ValueError: the query does not parse, or is refused before any plan is
+        made.
     """
 
 def sparql_execute(query: builtins.str, instances: typing.Sequence[LinkMLInstance], schema_view: SchemaView, dataset: DatasetSpec, *, max_triples: builtins.int = 500000, max_result_rows: builtins.int = 10000, max_eval_millis: typing.Optional[builtins.int] = None) -> tuple[builtins.str, builtins.str]:

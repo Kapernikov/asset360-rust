@@ -1,31 +1,25 @@
-//! A human-facing rendering of a refined plan.
+//! How a plan prints: the one printout a [`Plan`] has, naive or refined.
 //!
-//! [`crate::sparql_plan::refined_plan_text`] is the diagnostic printout: one
-//! line per node in index order, the claims and the obligations beside it,
-//! complete because a node that is not in the string is not in the plan. That
-//! ordering is the order the plan was built in, which is not the order a
-//! reader wants to meet it in.
+//! `Plan`'s `Display` is [`plan_text`]: the plan as a tree, scans and matches
+//! as leaves and the operators above them as branches, so a join's two sides
+//! sit under the join. Every node carries
 //!
-//! This rendering arranges the same facts for a reader:
+//! * an **executor tag** (`▦ sql` / `⚙ engine`) beginning in a fixed column,
+//!   so the SQL/engine cut is a straight line down the tree;
+//! * the **obligations it discharges** (`o0 o1`), after the tag. Node ids
+//!   change from the naive plan to the refined one; obligation ids do not, so
+//!   they are how a reader follows a triple from the naive plan's `match` into
+//!   the refined plan's scan.
 //!
-//! * the **verdict** first — who answers what, in one sentence, because that
-//!   is the first question a plan is opened to answer;
-//! * the **tree**, not the index order: scans as leaves, the operators above
-//!   them as branches, so a join's two sides sit under the join;
-//! * an **executor tag** per node (`▦ sql` / `⚙ engine`) beginning in a fixed
-//!   column, so the SQL/engine cut is a straight line down the tree instead of
-//!   scattered as `[S]`/`[E]`;
-//! * a **ledger** line: how many obligations were discharged and what, if
-//!   anything, is left — the roll-up of the per-node claims, stated once;
-//! * the **declined** rules, when there are any, as a closing section.
+//! Below the tree: the obligations, counted and listed with the residual
+//! marked, and the lifting rules' rewrites when any fired. Node ids appear
+//! nowhere: a note that names a node by id is rewritten to the label its tree
+//! line carries.
 //!
-//! What is deliberately *not* here: node ids (`n0`–`n4`), pass ids, the
-//! rewrites section. They exist for machines and for the design's proof
-//! obligations; a reader follows branches, and the ledger already carries the
-//! obligation roll-up. The diagnostic printout keeps them. One exception: the
-//! residual lines keep their `o<id>` (review Qwen 3), because the diagnostic
-//! printout numbers the obligations it lists and a reader cross-referencing
-//! the two needs the number beside the text.
+//! What the pipeline *did* with a plan -- the route, the verdict, whether the
+//! plan is what ran -- is not a property of the plan, so it is not in
+//! `Display`. [`render`] puts it above the plan, for
+//! [`crate::sparql_plan::refined_plan_text`].
 
 use std::fmt::Write as _;
 
@@ -58,9 +52,53 @@ fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// The refined plan and the pipeline's verdict on it, as one page a human can
-/// read: header, verdict, tree, ledger, and the declined rules when there are
-/// any.
+/// A plan, as text a human reads: the tree, then its obligations. What
+/// `Plan`'s `Display` prints -- the one printout a plan has, naive or refined.
+pub(crate) fn plan_text(plan: &Plan) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Plan ({} → {})",
+        plan.form.as_str(),
+        plan.form.expects()
+    );
+    if let Some(root) = plan.nodes.len().checked_sub(1) {
+        render_node(plan, root, "  ", None, &mut out);
+        // The tree is walked from the root; a node no path from the root
+        // reaches would be missing from it, and a printout that leaves out a
+        // node of the plan is not the plan. Each such node is printed with
+        // what hangs under it.
+        let mut reached = vec![false; plan.nodes.len()];
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !std::mem::replace(&mut reached[id], true) {
+                stack.extend(plan.nodes[id].op.input_ids());
+            }
+        }
+        let mut below_another = vec![false; plan.nodes.len()];
+        for node in &plan.nodes {
+            for input in node.op.input_ids() {
+                below_another[input] = true;
+            }
+        }
+        let unreached: Vec<NodeId> = (0..plan.nodes.len())
+            .filter(|id| !reached[*id] && !below_another[*id])
+            .collect();
+        if !unreached.is_empty() {
+            let _ = writeln!(out, "\nnot reached from the root");
+            for id in unreached {
+                render_node(plan, id, "  ", None, &mut out);
+            }
+        }
+    }
+    obligations(plan, &mut out);
+    rewrites(plan, &mut out);
+    out
+}
+
+/// The refined plan and the pipeline's verdict on it, as one page: header,
+/// verdict, the plan as its `Display` prints it, and the declined rules when
+/// there are any.
 ///
 /// `declined` is [`crate::sparql_rules::declined`]'s output for this plan,
 /// computed by the caller because it needs the schema. `schema_route` says the
@@ -77,8 +115,8 @@ pub(crate) fn render(
     let mut out = String::new();
     header(plan, refinement, refusal, schema_route, &mut out);
     verdict(plan, refinement, refusal, &mut out);
-    tree(plan, refinement, refusal, schema_route, &mut out);
-    ledger(plan, &mut out);
+    caption(refinement, refusal, schema_route, &mut out);
+    out.push_str(&plan_text(plan));
     declined_section(plan, declined, &mut out);
     out
 }
@@ -285,34 +323,19 @@ fn capitalize(text: &str, fallback: &str) -> String {
 // The tree
 // ---------------------------------------------------------------------------
 
-fn tree(
-    plan: &Plan,
-    refinement: &Refinement,
-    refusal: Option<&str>,
-    schema_route: bool,
-    out: &mut String,
-) {
-    // The caption says what became of the tree, and it depends on the route
-    // (review N3): on the schema route or a refusal there is no scoper fetch
-    // for production to answer over.
+/// What became of the plan, when it is not what production runs: on the
+/// schema route or a refusal there is no scoper fetch for production to answer
+/// over (review N3), and on a fallback the scoper's fetch is what runs.
+fn caption(refinement: &Refinement, refusal: Option<&str>, schema_route: bool, out: &mut String) {
     let caption = match refusal {
         Some(_) if schema_route => "production answers from the schema graph",
         Some(_) => "production refuses this query",
         None if matches!(refinement, Refinement::Fallback { .. }) => {
             "production answers over the scoper's fetch"
         }
-        None => "",
-    };
-    if caption.is_empty() {
-        let _ = writeln!(out, " plan");
-    } else {
-        let _ = writeln!(out, " plan  (refined; not executed — {caption})");
-    }
-    let root = match plan.nodes.len().checked_sub(1) {
-        Some(root) => root,
         None => return,
     };
-    render_node(plan, root, "  ", None, out);
+    let _ = writeln!(out, " (this plan is not executed — {caption})\n");
 }
 
 /// One node's line, its sub-lines (what a scan reads, slot by slot), and then
@@ -336,7 +359,25 @@ fn render_node(plan: &Plan, id: NodeId, indent: &str, last: Option<bool>, out: &
     // (review Qwen 6).
     let prefix = width(indent) + width(connector) + width(&label);
     let pad = " ".repeat(TAG_COLUMN.saturating_sub(prefix).max(1));
-    let _ = writeln!(out, "{indent}{connector}{label}{pad}{tag}");
+    // The obligations this node discharges, after its tag: how a reader
+    // follows one triple from the naive plan's `match` into the refined
+    // plan's scan, since node ids change between the two and obligation ids
+    // do not.
+    let claims = if node.discharges.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  {}",
+            node.discharges
+                .iter()
+                .map(|id| format!("o{id}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    let tag = format!("{tag:<8}{claims}");
+    let line = format!("{indent}{connector}{label}{pad}{tag}");
+    let _ = writeln!(out, "{}", line.trim_end());
     let child_indent = match last {
         None => "  ",
         Some(true) => "   ",
@@ -376,11 +417,10 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
             ..
         } => {
             let mut label = format!("scan {}", crate::sparql_plan::shorten(class_uri));
-            let extra = classes.iter().filter(|class| *class != class_uri).count();
-            if extra > 0 {
-                // Under `IS_A_AND_MIXINS` the extra classes are mixin users
-                // too, so the count says what is there, not what it is.
-                label.push_str(&format!(" (+ {extra} classes)"));
+            // The inference the records are read under, as the matches it
+            // replaced carried it.
+            if let Some(tag) = crate::sparql_refine::inference_tag(plan.data_inference) {
+                let _ = write!(label, " [{tag}]");
             }
             let _ = write!(label, " → ?{star_var}");
             if !identifier_values.is_empty() {
@@ -406,6 +446,18 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
                 );
             }
             let mut subs = Vec::new();
+            // The other classes the scan reads, by name: a sub-line rather
+            // than the label, because a family can be wide. Under
+            // `IS_A_AND_MIXINS` they are mixin users too, so the line says
+            // what is read, not why.
+            let others: Vec<String> = classes
+                .iter()
+                .filter(|class| *class != class_uri)
+                .map(|class| crate::sparql_plan::shorten(class))
+                .collect();
+            if !others.is_empty() {
+                subs.push(format!("+ {}", others.join(", ")));
+            }
             if let Some(var) = direct_type {
                 subs.push(format!("type → ?{var}"));
             }
@@ -418,7 +470,7 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
                     sub.push_str(" []");
                 }
                 if slot.presence == SlotPresence::Optional {
-                    sub.push('?');
+                    sub.push_str(" (optional)");
                 }
                 subs.push(sub);
             }
@@ -629,40 +681,67 @@ fn edge_text(reference: Option<&ReferenceEdge>, key: Option<&JoinKey>) -> String
 // Ledger and declined
 // ---------------------------------------------------------------------------
 
-fn ledger(plan: &Plan, out: &mut String) {
+/// The obligations: how many the plan discharges, then each one by id, the
+/// ids the tree's claims name. A residual obligation -- one no node claims --
+/// is marked where it is listed.
+fn obligations(plan: &Plan, out: &mut String) {
     let total = plan.obligations.len();
     // Saturating: an obligation id the ledger does not have must not panic a
     // renderer whose whole job is to be read.
     let discharged = total.saturating_sub(plan.residual.len());
-    if plan.residual.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n ledger    obligations {discharged} / {total} discharged · residual: none"
-        );
-        return;
-    }
+    let residual = if plan.residual.is_empty() {
+        "residual: none".to_owned()
+    } else {
+        format!(
+            "residual: {}",
+            plan.residual
+                .iter()
+                .map(|id| format!("o{id}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
     let _ = writeln!(
         out,
-        "\n ledger    obligations {discharged} / {total} discharged"
+        "\nobligations  {discharged} / {total} discharged · {residual}"
     );
-    let _ = writeln!(out, "           residual");
+    for (id, obligation) in plan.obligations.iter().enumerate() {
+        let mark = if plan.residual.contains(&id) {
+            "  ← residual"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  o{id:<3} {obligation}{mark}");
+    }
     for id in &plan.residual {
-        match plan.obligations.get(*id) {
-            Some(obligation) => {
-                let _ = writeln!(out, "             o{id}  {obligation}");
-            }
-            None => {
-                let _ = writeln!(out, "             o{id}  (not in the ledger)");
-            }
+        if *id >= total {
+            let _ = writeln!(out, "  o{id:<3} (not in the ledger)  ← residual");
         }
     }
 }
 
-fn declined_section(plan: &Plan, declined: &[(&'static str, NodeId, String)], out: &mut String) {
+/// What the lifting rules did, in the order they fired, with the nodes they
+/// name by the label their tree line carries.
+fn rewrites(plan: &Plan, out: &mut String) {
+    if plan.rewrites.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nrewrites");
+    for rewrite in &plan.rewrites {
+        let text = rewrite_node_ids(plan, &plan.render_node_refs(rewrite));
+        let _ = writeln!(out, "  {text}");
+    }
+}
+
+pub(crate) fn declined_section(
+    plan: &Plan,
+    declined: &[(&'static str, NodeId, String)],
+    out: &mut String,
+) {
     if declined.is_empty() {
         return;
     }
-    let _ = writeln!(out, "\n declined");
+    let _ = writeln!(out, "\ndeclined");
     for (rule, node, why) in declined {
         // The node by the label its tree line carries, not by an id the tree
         // never shows.
@@ -674,7 +753,7 @@ fn declined_section(plan: &Plan, declined: &[(&'static str, NodeId, String)], ou
         // same rewrite the verdict gets, so `n2` becomes the label its tree
         // line carries.
         let why = rewrite_node_ids(plan, why);
-        let _ = writeln!(out, "   {rule}  {label}  {why}");
+        let _ = writeln!(out, "  {rule}  {label}  {why}");
     }
 }
 
@@ -729,7 +808,7 @@ classes:
             &[],
             &[],
         );
-        crate::sparql_plan::pretty_plan_text(&parsed, &view, &dataset).expect("the query plans")
+        crate::sparql_plan::refined_plan_text(&parsed, &view, &dataset).expect("the query plans")
     }
 
     /// The join+filter query: the tree shows the cut, the ledger balances, and
@@ -796,10 +875,7 @@ classes:
         let text = pretty("SELECT ?s ?name WHERE { ?s a asset360:Track ; asset360:name ?name }");
         assert!(text.contains("route: statement"), "{text}");
         assert!(!text.contains("⚙ engine"), "{text}");
-        assert!(
-            text.contains("ledger    obligations 2 / 2 discharged"),
-            "{text}"
-        );
+        assert!(text.contains("obligations  2 / 2 discharged"), "{text}");
         // A wrapper over the projection does not hide it from the header.
         let limited = pretty(
             "SELECT DISTINCT ?s ?name WHERE { ?s a asset360:Track ; asset360:name ?name } LIMIT 5",
@@ -840,7 +916,7 @@ classes:
                 linkml_runtime::schema_rdf::TypeInference::ASSERTED,
             )],
         );
-        let text = crate::sparql_plan::pretty_plan_text(&parsed, &view, &dataset)
+        let text = crate::sparql_plan::refined_plan_text(&parsed, &view, &dataset)
             .expect("the query plans");
         assert!(text.contains("route: schema"), "{text}");
         assert!(

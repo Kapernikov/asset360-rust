@@ -1147,12 +1147,12 @@ mod tests {
             ("asset360:BaliseGroup", "baliseGroupType"),
         ] {
             assert!(
-                refined.contains(&format!("scan      {class} as ?s")),
+                refined.contains(&format!("scan {class} → ?s")),
                 "{class}'s arm folds into a scan of its own class alone:\n{refined}"
             );
             // #40: and that scan is narrowed by its own arm's schema filter.
             assert!(
-                refined.contains(&format!("filter    (?s.{slot} IN (")),
+                refined.contains(&format!("filter (?s.{slot} IN (")),
                 "the arm's schema filter narrows {class}'s scan:\n{refined}"
             );
         }
@@ -1192,11 +1192,11 @@ mod tests {
              {{ ?s a asset360:BaliseGroup }} }}"
         ));
         assert!(
-            plan.contains("values    ?code ?t"),
+            plan.contains("values ?code ?t"),
             "the arm's schema subplan is evaluated in place:\n{plan}"
         );
         assert!(
-            plan.contains("scan      asset360:BaliseGroup as ?s, requires []"),
+            plan.contains("scan asset360:BaliseGroup → ?s"),
             "the other arm is untouched -- it reads nothing the narrowing \
              asked for:\n{plan}"
         );
@@ -1231,7 +1231,7 @@ mod tests {
 
         let printed = format!("{plan}");
         assert_eq!(plan.find("values").len(), 1, "{printed}");
-        assert!(printed.contains("values    ?x ?y × 2 row(s)"), "{printed}");
+        assert!(printed.contains("values ?x ?y × 2 row(s)"), "{printed}");
     }
 
     /// Two regions that qualify independently are both materialised. The order
@@ -1322,7 +1322,7 @@ mod tests {
              FILTER(CONTAINS(?code, \"GS\")) }}"
         ));
         assert!(
-            plan.contains("values    ?code ?t"),
+            plan.contains("values ?code ?t"),
             "the region is evaluated rather than waiting forever:\n{plan}"
         );
         assert!(
@@ -1394,7 +1394,7 @@ mod tests {
              FILTER(CONTAINS(?code, ?id)) }}"
         ));
         assert!(
-            plan.contains("filter    CONTAINS(?code, ?id)"),
+            plan.contains("filter CONTAINS(?code, ?id)"),
             "the filter stays where the engine can evaluate it:\n{plan}"
         );
     }
@@ -1416,8 +1416,8 @@ mod tests {
             let plan = refined_for(&format!(
                 "SELECT ?s ?t WHERE {{ ?s a ?t . {graph_spelling} }}"
             ));
-            assert!(plan.contains("values    ?t"), "{plan}");
-            assert!(plan.contains("join      n0, n1  on ?t"), "{plan}");
+            assert!(plan.contains("values ?t"), "{plan}");
+            assert!(plan.contains("⋈ inner-join on ?t"), "{plan}");
             assert!(!plan.contains("graph "), "{plan}");
         }
     }
@@ -1486,7 +1486,7 @@ mod tests {
         );
         let values = refined
             .lines()
-            .find(|line| line.contains("values"))
+            .find(|line| line.contains("values ?"))
             .expect("the relation is in the plan");
         assert!(
             values.contains("× 2 row(s)"),
@@ -1494,7 +1494,7 @@ mod tests {
         );
         let filter = refined
             .lines()
-            .position(|line| line.contains("filter    CONTAINS"))
+            .position(|line| line.contains("filter CONTAINS"))
             .expect("the filter is in the plan");
         let join = refined
             .lines()
@@ -1646,12 +1646,22 @@ mod tests {
             "SELECT ?s WHERE { ?s a asset360:Signal . \
              FILTER NOT EXISTS { ?s asset360:NationalUniqueID \"GSA\" } }",
         );
-        let scan = refined
-            .lines()
-            .find(|line| line.contains("scan      asset360:Signal"))
+        // The scan's reads hang under it, one line per slot, up to the next
+        // node's line (the one carrying an executor tag).
+        let lines: Vec<&str> = refined.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("scan asset360:Signal"))
             .expect("the scan is in the plan");
+        let reads: Vec<&str> = lines[at + 1..]
+            .iter()
+            .take_while(|line| !line.contains("▦ sql") && !line.contains("⚙ engine"))
+            .map(|line| line.trim_start_matches([' ', '│']))
+            .collect();
         assert!(
-            !scan.contains("requires [NationalUniqueID"),
+            !reads
+                .iter()
+                .any(|read| read.starts_with("NationalUniqueID") && !read.contains("(optional)")),
             "a property only a negation reads must not be required:\n{refined}"
         );
     }

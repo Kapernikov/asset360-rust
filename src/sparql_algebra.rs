@@ -1754,7 +1754,7 @@ pub(crate) mod equivalence {
                         && inference != TypeInference::ASSERTED
                         && graph == inference
                     {
-                        assert!(!plan.to_string().contains("antijoin"), "{query}\n{plan}");
+                        assert!(!plan.to_string().contains("anti-join"), "{query}\n{plan}");
                     }
                 }
             }

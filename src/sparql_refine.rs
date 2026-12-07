@@ -3677,74 +3677,11 @@ impl Plan {
     }
 }
 
+/// The plan as a tree a human reads: see [`crate::sparql_plan_pretty`]. The
+/// one printout a plan has, naive or refined.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Plan ({} → {})", self.form.as_str(), self.form.expects())?;
-        // The nodes a printed `GRAPH` is above: what explains a match that
-        // reads no data graph.
-        let mut under_graph = vec![false; self.nodes.len()];
-        for (id, node) in self.nodes.iter().enumerate() {
-            if matches!(node.op, PlanOp::Graph { .. }) {
-                let mut stack = vec![id];
-                while let Some(at) = stack.pop() {
-                    for input in self.nodes[at].op.input_ids() {
-                        if !under_graph[input] {
-                            under_graph[input] = true;
-                            stack.push(input);
-                        }
-                    }
-                }
-            }
-        }
-        for (id, node) in self.nodes.iter().enumerate() {
-            let claims = if node.discharges.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  claims {}",
-                    node.discharges
-                        .iter()
-                        .map(|id| format!("o{id}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            };
-            let mut describe = node.op.describe_with(InferenceContext::Plan {
-                data: self.data_inference,
-                under_graph: under_graph[id],
-            });
-            if let Some(note) = crate::sparql_constant::lowered_note(self, id) {
-                describe = format!("{describe}  {note}");
-            }
-            writeln!(
-                f,
-                "  n{id:<3} {:<9} {:<44} {}{claims}",
-                node.op.kind(),
-                describe,
-                node.executor.tag()
-            )?;
-        }
-        if self.residual.is_empty() {
-            writeln!(f, "  residual  (empty)")?;
-        } else {
-            writeln!(f, "  residual")?;
-            for id in &self.residual {
-                if let Some(obligation) = self.obligations.get(*id) {
-                    writeln!(f, "      o{id}  {obligation}")?;
-                }
-            }
-        }
-        if !self.rewrites.is_empty() {
-            writeln!(f, "  rewrites")?;
-            for rewrite in &self.rewrites {
-                writeln!(f, "      {}", self.render_node_refs(rewrite))?;
-            }
-        }
-        writeln!(f, "\nobligations")?;
-        for (id, obligation) in self.obligations.iter().enumerate() {
-            writeln!(f, "  o{id}  {obligation}")?;
-        }
-        Ok(())
+        f.write_str(&crate::sparql_plan_pretty::plan_text(self))
     }
 }
 
@@ -4213,7 +4150,7 @@ enum InferenceContext {
 /// The tag the plan's data inference carries in plan text: its `Display`
 /// spelling, so the plan and the inference's own name never drift. Asserted is
 /// bare: a match that reads no data graph says so itself ([`reads_tag`]).
-fn inference_tag(inference: TypeInference) -> Option<String> {
+pub(crate) fn inference_tag(inference: TypeInference) -> Option<String> {
     (inference != TypeInference::ASSERTED).then(|| inference.to_string())
 }
 
@@ -6048,7 +5985,7 @@ mod tests {
                 .collect();
             assert_eq!(scans, vec![&expected], "{plan}");
             assert_eq!(
-                plan.to_string().contains("(+ asset360:ShuntSignal)"),
+                plan.to_string().contains("+ asset360:ShuntSignal"),
                 expected.len() > 1,
                 "{plan}"
             );
@@ -6908,12 +6845,16 @@ mod tests {
         for id in 0..plan.obligations.len() {
             assert!(printed.contains(&format!("o{id}")), "o{id}\n{printed}");
         }
-        for id in 0..plan.nodes.len() {
-            assert!(printed.contains(&format!("n{id}")), "n{id}\n{printed}");
-        }
-        assert!(printed.contains("[E]"), "{printed}");
+        // One line per node: every node line carries its executor tag, and a
+        // tree with no shared inputs prints each node once.
+        let node_lines = printed
+            .lines()
+            .filter(|line| line.contains("▦ sql") || line.contains("⚙ engine"))
+            .count();
+        assert_eq!(node_lines, plan.nodes.len(), "{printed}");
+        assert!(printed.contains("⚙ engine"), "{printed}");
         assert!(printed.contains("asset360:TunnelComplex"), "{printed}");
-        assert!(printed.contains("residual  (empty)"), "{printed}");
+        assert!(printed.contains("residual: none"), "{printed}");
         println!("{printed}");
     }
 

@@ -113,7 +113,6 @@ pub fn runtime_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(sparql_inexact_reasons, m)?)?;
         m.add_function(wrap_pyfunction!(py_plan_query_refined, m)?)?;
         m.add_function(wrap_pyfunction!(py_refined_plan_text, m)?)?;
-        m.add_function(wrap_pyfunction!(py_pretty_plan_text, m)?)?;
         m.add_function(wrap_pyfunction!(py_naive_plan_text, m)?)?;
         m.add_function(wrap_pyfunction!(sparql_execute, m)?)?;
         m.add_function(wrap_pyfunction!(sparql_execute_plan, m)?)?;
@@ -4284,7 +4283,9 @@ fn py_plan_query_refined(
 ///     dataset: The :class:`DatasetSpec` the endpoint serves.
 ///
 /// Returns:
-///     str: the plan, one line per node, with the obligation ledger.
+///     str: the plan as a tree (scans and matches as leaves, each node tagged
+///     with its executor and the obligations it discharges), then the
+///     obligations. The same printout :func:`refined_plan_text` gives its plan.
 ///
 /// Raises:
 ///     ValueError: the query does not parse or cannot be represented.
@@ -4300,12 +4301,14 @@ fn py_naive_plan_text(query: &str, dataset: PyDatasetSpec) -> PyResult<String> {
 #[pyfunction]
 #[pyo3(name = "refined_plan_text")]
 #[pyo3(signature = (query, schema_view, dataset))]
-/// The refined plan for a query, as the text the Rust tests print.
+/// The refined plan for a query, with what the pipeline decided to do with it.
 ///
 /// Diagnostics, and the one thing the `ExecutionPlan` artifact cannot show: on
 /// a fallback the artifact carries the scoper's operators, so the plan that was
-/// rejected leaves no trace beyond `refinement_reason`. This is that plan, and
-/// its `declined` section names the rule that did not fire and why.
+/// rejected leaves no trace beyond `refinement_reason`. This is that plan, the
+/// verdict beside it, and a `declined` section naming the rules that did not
+/// fire and why. A query the pipeline refuses after refinement prints its
+/// plan with the refusal as the verdict, rather than raising.
 ///
 /// Args:
 ///     query: SPARQL query string.
@@ -4315,10 +4318,13 @@ fn py_naive_plan_text(query: &str, dataset: PyDatasetSpec) -> PyResult<String> {
 ///         production serves.
 ///
 /// Returns:
-///     str: the plan, one line per node, with the obligation ledger.
+///     str: one page: the route and the verdict, the plan in the same tree
+///     :func:`naive_plan_text` prints, and the declined rules when there are
+///     any.
 ///
 /// Raises:
-///     ValueError: the query does not parse or cannot be represented.
+///     ValueError: the query does not parse, or is refused before any plan is
+///     made.
 fn py_refined_plan_text(
     py: Python<'_>,
     query: &str,
@@ -4331,50 +4337,6 @@ fn py_refined_plan_text(
     let parsed = crate::sparql_scoper::parse_query(query, Some(sv))
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     crate::sparql_plan::refined_plan_text(&parsed, sv, &dataset.inner)
-        .map_err(pyo3::exceptions::PyValueError::new_err)
-}
-
-#[cfg(all(feature = "python-bindings", feature = "sparql-endpoint"))]
-#[cfg_attr(feature = "stubgen", gen_stub_pyfunction)]
-#[pyfunction]
-#[pyo3(name = "pretty_plan_text")]
-#[pyo3(signature = (query, schema_view, dataset))]
-/// The same refined plan as :func:`refined_plan_text`, arranged for a reader
-/// instead of for the design's ledger: the verdict first, then the plan as a
-/// tree with an executor tag per node, then the obligation roll-up.
-///
-/// Where :func:`refined_plan_text` prints nodes in the order they were built
-/// and lists every obligation beside the node that claims it, this prints the
-/// tree a reader follows — scans as leaves, the operators above them as
-/// branches — tags each node `▦ sql` or `⚙ engine` in a fixed column so the
-/// SQL/engine cut is visible inside the tree, and closes with one ledger line
-/// (`obligations n / n discharged`) and the declined rules when there are any.
-///
-/// Args:
-///     query: SPARQL query string.
-///     schema_view: The LinkML schema.
-///     dataset: The :class:`DatasetSpec` the endpoint serves. Same parameter
-///         and same reason as :func:`refined_plan_text`: the plan printed is
-///         the one production builds only for the dataset production serves.
-///
-/// Returns:
-///     str: the plan, one page: header, verdict, tree, ledger, and the
-///     declined rules when there are any.
-///
-/// Raises:
-///     ValueError: the query does not parse or cannot be represented.
-fn py_pretty_plan_text(
-    py: Python<'_>,
-    query: &str,
-    schema_view: Py<PySchemaView>,
-    dataset: PyDatasetSpec,
-) -> PyResult<String> {
-    let bound = schema_view.bind(py);
-    let sv_ref = bound.borrow();
-    let sv = sv_ref.as_rust();
-    let parsed = crate::sparql_scoper::parse_query(query, Some(sv))
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    crate::sparql_plan::pretty_plan_text(&parsed, sv, &dataset.inner)
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 

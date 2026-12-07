@@ -385,7 +385,7 @@ pub fn reads_only_the_schema_graph(
 }
 
 /// [`reads_only_the_schema_graph`] over an already-parsed query, for callers
-/// that hold the algebra rather than the text (the pretty printout's refusal
+/// that hold the algebra rather than the text (the plan printout's refusal
 /// classification, review N1).
 pub fn reads_only_the_schema_graph_of(parsed: &spargebra::Query, dataset: &DatasetSpec) -> bool {
     use crate::sparql_dataset::{GraphReads, QueryGraphs};
