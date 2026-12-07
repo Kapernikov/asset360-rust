@@ -1146,8 +1146,10 @@ mod tests {
             ("asset360:Signal", "signalType"),
             ("asset360:BaliseGroup", "baliseGroupType"),
         ] {
+            // Its own class alone: no line of other classes under the scan.
+            let reads = scan_reads(&refined, &format!("scan {class} → ?s"));
             assert!(
-                refined.contains(&format!("scan {class} → ?s")),
+                !reads.iter().any(|read| read.starts_with("+ ")),
                 "{class}'s arm folds into a scan of its own class alone:\n{refined}"
             );
             // #40: and that scan is narrowed by its own arm's schema filter.
@@ -1196,7 +1198,7 @@ mod tests {
             "the arm's schema subplan is evaluated in place:\n{plan}"
         );
         assert!(
-            plan.contains("scan asset360:BaliseGroup → ?s"),
+            scan_reads(&plan, "scan asset360:BaliseGroup → ?s").is_empty(),
             "the other arm is untouched -- it reads nothing the narrowing \
              asked for:\n{plan}"
         );
@@ -1450,6 +1452,25 @@ mod tests {
 
     /// The refined plan, for the cases that are about a node rather than about
     /// the statement.
+    /// The lines that hang under the scan whose tree line contains `scan`:
+    /// its other classes (`+ …`), its type designator and one line per slot
+    /// it reads, up to the next node's line (the one carrying an executor
+    /// tag). Panics when the plan has no such scan.
+    fn scan_reads(text: &str, scan: &str) -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains(scan))
+            .unwrap_or_else(|| panic!("no `{scan}` in:\n{text}"));
+        lines[at + 1..]
+            .iter()
+            .take_while(|line| {
+                !line.trim().is_empty() && !line.contains("▦ sql") && !line.contains("⚙ engine")
+            })
+            .map(|line| line.trim_start_matches([' ', '│']).to_owned())
+            .collect()
+    }
+
     fn refined_for(body: &str) -> String {
         crate::sparql_plan::plan_texts_of(
             &query(body),
@@ -1646,18 +1667,7 @@ mod tests {
             "SELECT ?s WHERE { ?s a asset360:Signal . \
              FILTER NOT EXISTS { ?s asset360:NationalUniqueID \"GSA\" } }",
         );
-        // The scan's reads hang under it, one line per slot, up to the next
-        // node's line (the one carrying an executor tag).
-        let lines: Vec<&str> = refined.lines().collect();
-        let at = lines
-            .iter()
-            .position(|line| line.contains("scan asset360:Signal"))
-            .expect("the scan is in the plan");
-        let reads: Vec<&str> = lines[at + 1..]
-            .iter()
-            .take_while(|line| !line.contains("▦ sql") && !line.contains("⚙ engine"))
-            .map(|line| line.trim_start_matches([' ', '│']))
-            .collect();
+        let reads = scan_reads(&refined, "scan asset360:Signal");
         assert!(
             !reads
                 .iter()
