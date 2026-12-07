@@ -3761,6 +3761,33 @@ impl PlanOp {
         self.describe_with(InferenceContext::Bare)
     }
 
+    /// [`PlanOp::describe`] in the plan's own context, for renderings of a
+    /// plan that carry the same tags the plan's printout does (review Opus 5):
+    /// the inference the query reads its records under, and whether a printed
+    /// `GRAPH` above the node explains a match that reads no data graph.
+    pub(crate) fn describe_in_plan(plan: &Plan, id: NodeId) -> String {
+        // The nodes a printed `GRAPH` is above: what explains a match that
+        // reads no data graph. The same walk the plan's printout does.
+        let mut under_graph = vec![false; plan.nodes.len()];
+        for (at, node) in plan.nodes.iter().enumerate() {
+            if matches!(node.op, PlanOp::Graph { .. }) {
+                let mut stack = vec![at];
+                while let Some(from) = stack.pop() {
+                    for input in plan.nodes[from].op.input_ids() {
+                        if !under_graph[input] {
+                            under_graph[input] = true;
+                            stack.push(input);
+                        }
+                    }
+                }
+            }
+        }
+        plan.nodes[id].op.describe_with(InferenceContext::Plan {
+            data: plan.data_inference,
+            under_graph: under_graph[id],
+        })
+    }
+
     /// [`PlanOp::describe`] with the context the plan's printout has, so a
     /// match reading no data graph and one reading the asserted graph are
     /// told apart (see [`inference_tag`]).

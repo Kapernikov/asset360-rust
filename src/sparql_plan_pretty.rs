@@ -22,9 +22,14 @@
 //! What is deliberately *not* here: node ids (`n0`–`n4`), pass ids, the
 //! rewrites section. They exist for machines and for the design's proof
 //! obligations; a reader follows branches, and the ledger already carries the
-//! obligation roll-up. The diagnostic printout keeps them.
+//! obligation roll-up. The diagnostic printout keeps them. One exception: the
+//! residual lines keep their `o<id>` (review Qwen 3), because the diagnostic
+//! printout numbers the obligations it lists and a reader cross-referencing
+//! the two needs the number beside the text.
 
 use std::fmt::Write as _;
+
+use unicode_width::UnicodeWidthStr;
 
 use crate::sparql_plan::Refinement;
 use crate::sparql_refine::{
@@ -37,59 +42,81 @@ use crate::sparql_refine::{
 /// truncated.
 const TAG_COLUMN: usize = 72;
 
+/// The width the verdict wraps at. The pipeline's notes are sentences and stay
+/// one sentence, but a 200-character line is a wall, not a page.
+const VERDICT_WIDTH: usize = 100;
+
+/// The columns the verdict's label occupies (" verdict   "), so a wrapped
+/// line's continuation aligns under the first and every line stays inside
+/// [`VERDICT_WIDTH`].
+const VERDICT_INDENT: usize = 11;
+
+/// The display width of `text`: the column a terminal or editor puts it at.
+/// Character counts are not display width -- CJK names and emoji-presentation
+/// `⚙` are twice as wide as they are long (review Qwen 6).
+fn width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
 /// The refined plan and the pipeline's verdict on it, as one page a human can
 /// read: header, verdict, tree, ledger, and the declined rules when there are
 /// any.
 ///
 /// `declined` is [`crate::sparql_rules::declined`]'s output for this plan,
-/// computed by the caller because it needs the schema.
+/// computed by the caller because it needs the schema. `schema_route` says the
+/// refusal is the schema-graph route's answer rather than a refusal the
+/// pipeline stands by -- decided by the caller from the endpoint's own
+/// predicate, because the renderer holds sentences, not error variants.
 pub(crate) fn render(
     plan: &Plan,
     refinement: &Refinement,
     declined: &[(&'static str, NodeId, String)],
     refusal: Option<&str>,
+    schema_route: bool,
 ) -> String {
     let mut out = String::new();
-    header(plan, refinement, refusal, &mut out);
+    header(plan, refinement, refusal, schema_route, &mut out);
     verdict(plan, refinement, refusal, &mut out);
-    tree(plan, executed(refinement, refusal), &mut out);
+    tree(plan, refinement, refusal, schema_route, &mut out);
     ledger(plan, &mut out);
     declined_section(plan, declined, &mut out);
     out
-}
-
-/// Whether production runs this tree. A refinement that declined, or a refusal
-/// after refinement, leaves the tree as the plan the rules derived -- not as
-/// what answers -- and the page says so.
-fn executed(refinement: &Refinement, refusal: Option<&str>) -> bool {
-    refusal.is_none() && !matches!(refinement, Refinement::Fallback { .. })
 }
 
 // ---------------------------------------------------------------------------
 // Header and verdict
 // ---------------------------------------------------------------------------
 
-fn header(plan: &Plan, refinement: &Refinement, refusal: Option<&str>, out: &mut String) {
+fn header(
+    plan: &Plan,
+    refinement: &Refinement,
+    refusal: Option<&str>,
+    schema_route: bool,
+    out: &mut String,
+) {
     let subject = match &plan.form {
         QueryForm::Select => projection(plan, "SELECT"),
         QueryForm::Describe => projection(plan, "DESCRIBE"),
         form => form.as_str().to_owned(),
     };
+    // The route a refusal gets is decided by the caller's predicate, not by
+    // the sentence's shape (review N1): the renderer is told, not guesses
+    // again.
     let route = match refusal {
-        Some(refusal) if refusal.starts_with("Answered by the schema-graph route") => "schema",
+        Some(_) if schema_route => "schema",
         Some(_) => "refused",
         None => route_tag(refinement),
     };
     let pad = " ".repeat(
         TAG_COLUMN
-            .saturating_sub(subject.chars().count() + "route: ".len())
+            .saturating_sub(width(&subject) + "route: ".len())
             .max(1),
     );
     let line = format!(" {subject}{pad}route: {route}");
     let _ = writeln!(out, "{line}");
     // The rule is at least as wide as the header, so a long projection does
     // not run past it.
-    let _ = writeln!(out, "{}", "═".repeat(TAG_COLUMN.max(line.chars().count())));
+    let _ = writeln!(out, "{}", "═".repeat(TAG_COLUMN.max(width(&line))));
 }
 
 /// The projection in the header: the first `Project` below whatever wraps the
@@ -165,7 +192,41 @@ fn verdict(plan: &Plan, refinement: &Refinement, refusal: Option<&str>, out: &mu
     // The pipeline's notes name nodes by id and the tree carries none, so
     // every `n4` in a sentence becomes the label its tree line carries.
     let sentence = rewrite_node_ids(plan, &sentence);
-    let _ = writeln!(out, " verdict   {sentence}\n");
+    // A note can run past 200 characters; wrap it, with the continuation
+    // lines aligned under the first (review Opus 4). The wrap budget is the
+    // margin minus the label indent, so every line -- first or continuation --
+    // stays inside `VERDICT_WIDTH` columns.
+    let lines = wrap_words(&sentence, VERDICT_WIDTH - VERDICT_INDENT);
+    let _ = writeln!(out, " verdict   {}", lines[0]);
+    for continuation in &lines[1..] {
+        let _ = writeln!(out, "{}{continuation}", " ".repeat(VERDICT_INDENT));
+    }
+    let _ = writeln!(out);
+}
+
+/// Wrap `text` into lines no wider than `width` display columns, breaking at
+/// spaces. A word wider than the line keeps its own line: nothing is
+/// truncated, because the sentence is the plan's account and may not lose a
+/// word to the margin.
+fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        if !current.is_empty() && width(&current) + 1 + width(word) > max_width {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 /// Resolve every standalone `n<id>` in `text` to the label `id`'s tree line
@@ -175,10 +236,18 @@ fn rewrite_node_ids(plan: &Plan, text: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
+        // A `?n1` or `$n1` is a variable the query carries, not the pipeline's
+        // node id (review N2): `n`-prefixed variables are common, and the
+        // suggested rewrites a refusal suggests are the text the user is meant
+        // to copy, so they must not come out nonsense.
         let standalone = chars[i] == 'n'
             && i + 1 < chars.len()
             && chars[i + 1].is_ascii_digit()
-            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'));
+            && (i == 0
+                || !(chars[i - 1].is_alphanumeric()
+                    || chars[i - 1] == '_'
+                    || chars[i - 1] == '?'
+                    || chars[i - 1] == '$'));
         if !standalone {
             out.push(chars[i]);
             i += 1;
@@ -216,14 +285,28 @@ fn capitalize(text: &str, fallback: &str) -> String {
 // The tree
 // ---------------------------------------------------------------------------
 
-fn tree(plan: &Plan, executed: bool, out: &mut String) {
-    if executed {
+fn tree(
+    plan: &Plan,
+    refinement: &Refinement,
+    refusal: Option<&str>,
+    schema_route: bool,
+    out: &mut String,
+) {
+    // The caption says what became of the tree, and it depends on the route
+    // (review N3): on the schema route or a refusal there is no scoper fetch
+    // for production to answer over.
+    let caption = match refusal {
+        Some(_) if schema_route => "production answers from the schema graph",
+        Some(_) => "production refuses this query",
+        None if matches!(refinement, Refinement::Fallback { .. }) => {
+            "production answers over the scoper's fetch"
+        }
+        None => "",
+    };
+    if caption.is_empty() {
         let _ = writeln!(out, " plan");
     } else {
-        let _ = writeln!(
-            out,
-            " plan  (refined; not executed — production answers over the scoper's fetch)"
-        );
+        let _ = writeln!(out, " plan  (refined; not executed — {caption})");
     }
     let root = match plan.nodes.len().checked_sub(1) {
         Some(root) => root,
@@ -249,8 +332,9 @@ fn render_node(plan: &Plan, id: NodeId, indent: &str, last: Option<bool>, out: &
     };
     // The tag begins in the fixed column, so the cut between the SQL subplan
     // and the engine's is a straight line down the tree; a label too long for
-    // the column pushes its tag along.
-    let prefix = indent.chars().count() + connector.chars().count() + label.chars().count();
+    // the column pushes its tag along. Display width, not character count
+    // (review Qwen 6).
+    let prefix = width(indent) + width(connector) + width(&label);
     let pad = " ".repeat(TAG_COLUMN.saturating_sub(prefix).max(1));
     let _ = writeln!(out, "{indent}{connector}{label}{pad}{tag}");
     let child_indent = match last {
@@ -496,9 +580,16 @@ fn node_label(plan: &Plan, id: NodeId) -> (String, Vec<String>) {
         ),
         PlanOp::Ask { .. } => ("ask".to_owned(), Vec::new()),
         PlanOp::Path { .. } | PlanOp::Match { .. } | PlanOp::Unit => (
-            format!("{} {}", node_op.kind(), node_op.describe())
-                .trim()
-                .to_owned(),
+            // The plan's own description, in the plan's own context, so the
+            // `[inference]`/`[is_a]`/`[schema graph]` tags the diagnostic
+            // printout carries are here too (review Opus 5).
+            format!(
+                "{} {}",
+                node_op.kind(),
+                crate::sparql_refine::PlanOp::describe_in_plan(plan, id)
+            )
+            .trim()
+            .to_owned(),
             Vec::new(),
         ),
     }
@@ -579,6 +670,10 @@ fn declined_section(plan: &Plan, declined: &[(&'static str, NodeId, String)], ou
             Some(_) => node_label(plan, *node).0,
             None => format!("n{node}"),
         };
+        // The guard's sentence names nodes by id too (review Opus 4): the
+        // same rewrite the verdict gets, so `n2` becomes the label its tree
+        // line carries.
+        let why = rewrite_node_ids(plan, why);
         let _ = writeln!(out, "   {rule}  {label}  {why}");
     }
 }
@@ -654,11 +749,14 @@ classes:
         assert!(text.contains("route: rows"), "{text}");
         // The tags begin in the fixed column, straight down the tree; a label
         // too long for the column pushes its tag along, never pulls it back.
+        // Measured in characters from the line's start, not bytes: nested
+        // lines begin with multi-byte connectors, and a byte offset would
+        // pass the column trivially (review Opus 3).
         let mut starts = Vec::new();
         for line in text.lines() {
             for tag in ["▦ sql", "⚙ engine"] {
                 if let Some(at) = line.find(tag) {
-                    starts.push(at);
+                    starts.push(line[..at].chars().count());
                 }
             }
         }
@@ -669,10 +767,15 @@ classes:
             "{text}"
         );
         assert!(starts.iter().all(|at| *at >= super::TAG_COLUMN), "{text}");
-        assert!(
-            text.contains("ledger    obligations 5 / 5 discharged"),
-            "{text}"
-        );
+        // And a line pins the column exactly, so the alignment is not merely
+        // "at or past".
+        assert!(starts.contains(&super::TAG_COLUMN), "{text}");
+        // The ledger balances: every obligation discharged, whatever the plan
+        // has. Read off the line rather than pinned to a hand-counted total
+        // (review Qwen 8).
+        let (discharged, total) = ledger(&text);
+        assert_eq!(discharged, total, "{text}");
+        assert!(total > 0, "{text}");
         // An equality join between two stars does not lower to one statement:
         // the tree is the plan the rules derived, refined but not executed,
         // and says so.
@@ -705,13 +808,187 @@ classes:
         // An ASK carries its form, not a projection.
         let ask = pretty("ASK { ?s a asset360:Track }");
         assert!(ask.contains("ASK"), "{ask}");
-        // A query with no record scope is a sentence, not an error: the
-        // schema-graph route answers it.
+        // A query with no record scope and no schema graph to read is a
+        // refusal, not an answer (review N1): the page says the pipeline
+        // refused it, rather than claiming the schema-graph route answered.
         let unscoped = pretty(
             "SELECT ?c WHERE { GRAPH <urn:graph:schema> { ?c rdfs:subClassOf asset360:Asset } }",
         );
-        assert!(unscoped.contains("schema-graph route"), "{unscoped}");
-        assert!(unscoped.contains("route: schema"), "{unscoped}");
+        assert!(unscoped.contains("route: refused"), "{unscoped}");
+        assert!(unscoped.contains("Refused by the pipeline"), "{unscoped}");
+        assert!(!unscoped.contains("schema-graph route"), "{unscoped}");
+    }
+
+    /// A query that reads only the schema graph is answered by that route --
+    /// and only then (review N1): the predicate the endpoint itself applies,
+    /// not the refusal sentence's prefix, decides which sentence the page
+    /// shows.
+    #[test]
+    fn a_schema_graph_query_is_answered_by_the_schema_route() {
+        let view = schema();
+        let parsed = crate::sparql_scoper::parse_query(
+            "SELECT ?c WHERE { GRAPH <https://data.infrabel.be/asset360/schema> \
+             { ?c rdfs:subClassOf owl:Class } }",
+            Some(&view),
+        )
+        .expect("the query parses");
+        let dataset = crate::sparql_dataset::dataset_with(
+            linkml_runtime::schema_rdf::TypeInference::IS_A,
+            &[],
+            &[(
+                "https://data.infrabel.be/asset360/schema",
+                linkml_runtime::schema_rdf::TypeInference::ASSERTED,
+            )],
+        );
+        let text = crate::sparql_plan::pretty_plan_text(&parsed, &view, &dataset)
+            .expect("the query plans");
+        assert!(text.contains("route: schema"), "{text}");
+        assert!(
+            text.contains("Answered by the schema-graph route"),
+            "{text}"
+        );
+        // The caption depends on the route (review N3): there is no scoper
+        // fetch on this route, so the page does not claim one.
+        assert!(
+            text.contains("production answers from the schema graph"),
+            "{text}"
+        );
+        assert!(!text.contains("scoper's fetch"), "{text}");
+    }
+
+    /// The other half of review N1: an untyped star is a data query, and the
+    /// pipeline refuses it. The page must not say it is answered.
+    #[test]
+    fn an_untyped_star_is_a_refusal_not_an_answer() {
+        let text = pretty("SELECT ?s ?n WHERE { ?s asset360:name ?n }");
+        assert!(text.contains("route: refused"), "{text}");
+        assert!(text.contains("Refused by the pipeline"), "{text}");
+        assert!(!text.contains("schema-graph route"), "{text}");
+        // The refusal's advice is the text the user copies, and it survives
+        // the page intact.
+        assert!(text.contains("asset360:name ?n"), "{text}");
+    }
+
+    /// Node-id rewriting (review N2): a variable named `?n1` or `$n2` is the
+    /// query's, not the pipeline's, and the suggested rewrites must not come
+    /// out nonsense; a real id still becomes its tree label, and an id the
+    /// plan does not have stays as written.
+    #[test]
+    fn node_id_rewrites_leave_variables_alone() {
+        let view = schema();
+        let parsed = crate::sparql_scoper::parse_query(
+            "SELECT ?s ?name WHERE { ?s a asset360:Track ; asset360:name ?name }",
+            Some(&view),
+        )
+        .expect("the query parses");
+        let dataset = crate::sparql_dataset::dataset_with(
+            linkml_runtime::schema_rdf::TypeInference::IS_A,
+            &[],
+            &[],
+        );
+        let plan = crate::sparql_refine::naive_plan(&parsed, &dataset).expect("the plan builds");
+        let rewritten = super::rewrite_node_ids(
+            &plan,
+            "n0 meets n1, but ?n1 and $n2 are variables; n99 is unknown",
+        );
+        assert!(rewritten.contains("?n1"), "{rewritten}");
+        assert!(rewritten.contains("$n2"), "{rewritten}");
+        assert!(!rewritten.contains("n0"), "{rewritten}");
+        assert!(rewritten.contains("n99"), "{rewritten}");
+        // And the real id became its label, not itself.
+        assert!(!rewritten.contains(" n1 "), "{rewritten}");
+    }
+
+    /// The declined section and a non-empty residual (review Opus 8): the
+    /// section renders, the guard's node id becomes the tree's label, and the
+    /// ledger says what is left.
+    #[test]
+    fn a_declined_rule_and_a_residual_render_for_a_reader() {
+        let view = schema();
+        let parsed = crate::sparql_scoper::parse_query(
+            "SELECT ?t ?line WHERE { ?t a asset360:Track ; asset360:refersToLine ?line }",
+            Some(&view),
+        )
+        .expect("the query parses");
+        let dataset = crate::sparql_dataset::dataset_with(
+            linkml_runtime::schema_rdf::TypeInference::IS_A,
+            &[],
+            &[],
+        );
+        let mut plan =
+            crate::sparql_refine::naive_plan(&parsed, &dataset).expect("the plan builds");
+        // One obligation left, and one the ledger does not know: both render,
+        // neither panics.
+        plan.residual = vec![0, 99];
+        let declined = vec![(
+            "page_below_one_to_one",
+            1,
+            "G3a: n1 (join) is not one-to-one".to_owned(),
+        )];
+        let text = super::render(
+            &plan,
+            &crate::sparql_plan::Refinement::Used(None),
+            &declined,
+            None,
+            false,
+        );
+        assert!(text.contains("declined"), "{text}");
+        assert!(text.contains("page_below_one_to_one"), "{text}");
+        // The guard's sentence names a node by id; the page shows the label
+        // the tree carries instead (review Opus 4).
+        assert!(!text.contains("G3a: n1"), "{text}");
+        // The residual renders with its obligation ids, which the module doc
+        // keeps on purpose (review Qwen 3).
+        assert!(text.contains("residual"), "{text}");
+        assert!(text.contains("o0"), "{text}");
+        assert!(text.contains("(not in the ledger)"), "{text}");
+        let (discharged, total) = ledger(&text);
+        assert_eq!(total - discharged, 2, "{text}");
+    }
+
+    /// CONSTRUCT and DESCRIBE carry their forms in the header (review Opus 8:
+    /// neither was tested).
+    #[test]
+    fn construct_and_describe_carry_their_forms() {
+        let describe = pretty("DESCRIBE ?t WHERE { ?t a asset360:Track }");
+        assert!(describe.contains("DESCRIBE ?t"), "{describe}");
+        let construct = pretty(
+            "CONSTRUCT { ?s asset360:name ?n } WHERE { ?s a asset360:Track ; asset360:name ?n }",
+        );
+        assert!(construct.contains("CONSTRUCT"), "{construct}");
+        assert!(construct.contains("construct"), "{construct}");
+    }
+
+    /// The verdict wraps at the margin rather than running to 200 columns
+    /// (review Opus 4), and never loses a word.
+    #[test]
+    fn the_verdict_wraps_at_the_margin() {
+        let long: String = (0..60).map(|i| format!("word{i} ")).collect();
+        let lines = super::wrap_words(long.trim_end(), 100);
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            assert!(line.chars().count() <= 100, "{line}");
+        }
+        // Nothing lost: every word survives.
+        let rejoined = lines.join(" ");
+        for i in 0..60 {
+            assert!(rejoined.contains(&format!("word{i}")), "{rejoined}");
+        }
+    }
+
+    /// The ledger line, read off the page: how many obligations were
+    /// discharged of how many.
+    fn ledger(text: &str) -> (usize, usize) {
+        let line = text
+            .lines()
+            .find(|line| line.contains("obligations "))
+            .expect("the page carries a ledger line");
+        let rest = line.split("obligations ").nth(1).expect("a ledger line");
+        let mut parts = rest.split_whitespace();
+        let discharged: usize = parts.next().expect("a count").parse().expect("a count");
+        assert_eq!(parts.next(), Some("/"), "{line}");
+        let total: usize = parts.next().expect("a count").parse().expect("a count");
+        (discharged, total)
     }
 
     /// A union is fetched, not answered: the tree still shows the SQL lane.

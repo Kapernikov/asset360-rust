@@ -305,6 +305,15 @@ pub struct ExecutionPlan {
     /// How this plan is to be run, and what the engine was left. See
     /// [`plan_query_refined`].
     pub refinement: Refinement,
+    /// The refined plan this artifact was derived from: with the lifts the
+    /// pipeline kept when they reach the rows route or settle as a statement
+    /// of their own, placed with the island the rows route inserted. The
+    /// pretty printout renders its tree from here, so the tree and the
+    /// verdict come from the one plan the pipeline ran (review Opus 6/N4).
+    /// `None` when no refined plan exists -- the naive builder could not make
+    /// one -- and the pretty printout renders the plan the rules derive
+    /// instead, and says so.
+    pub(crate) refined_plan: Option<crate::sparql_refine::Plan>,
     /// The dataset the plan was made for. The inference of every scan and the
     /// schema graphs a finish query may read were decided under it, so
     /// [`crate::sparql_executor::sparql_finish`] reads it from here rather than
@@ -1355,7 +1364,7 @@ fn refined_plan_for(
         crate::sparql_refine::Plan,
         DatasetSpec,
         Query,
-        Result<ExecutionPlan, String>,
+        Result<ExecutionPlan, ScopeError>,
     ),
     String,
 > {
@@ -1389,19 +1398,19 @@ fn refined_plan_for(
     let naive = crate::sparql_refine::naive_plan(&parsed, dataset).map_err(|e| e.to_string())?;
     // The plan production builds, as the one artifact it is: with the lifts
     // when they reach the rows route or settle as a statement of their own,
-    // without them otherwise (see `plan_query_refined`). The same call is the
-    // verdict the pretty printout reads, so the tree and the sentence cannot
-    // come from two plans.
-    let execution =
-        plan_query_refined(&parsed, schema, dataset, Finishing::Rows).map_err(|e| e.to_string());
-    let lifts = execution.as_ref().ok().is_some_and(|plan| {
-        matches!(
-            plan.refinement,
-            Refinement::UsedRows(_) | Refinement::UsedAlone(_)
-        )
-    });
+    // without them otherwise (see `plan_query_refined`). The pretty printout
+    // reads the verdict off the artifact and renders its tree from the
+    // artifact's own refined plan (`ExecutionPlan::refined_plan`), so the
+    // tree and the sentence are one plan's, not the artifact's and a
+    // re-derivation's (review Opus 6/N4).
+    let execution = plan_query_refined(&parsed, schema, dataset, Finishing::Rows);
     let visible = dataset.read_by(&parsed);
-    let rules = refine_rules(schema, &visible, lifts);
+    // The rules-derived plan, for the one case the artifact does not cover: a
+    // refusal after refinement, where there is no artifact and the tree is
+    // the plan the rules derived. It is refined without lifts, because a
+    // refusal carries no lifts: `plan_query_refined` keeps them only on the
+    // route that answers, and an answer's tree comes from the artifact.
+    let rules = refine_rules(schema, &visible, false);
     let borrowed: Vec<&dyn crate::sparql_rules::Rule> =
         rules.iter().map(|rule| rule.as_ref()).collect();
     let mut plan = naive;
@@ -1436,10 +1445,20 @@ pub fn pretty_plan_text(
     // did not type -- is a sentence of its own and not an error: the tree is
     // still the plan the rules derived, and saying what became of it is the
     // point of the page.
-    let (refinement, refusal) = match execution {
-        Ok(execution) => (execution.refinement, None),
+    //
+    // Which sentence an unscoped refusal gets is the endpoint's own question,
+    // asked the endpoint's own way (review N1): the schema-graph route answers
+    // a query only while it reads only the schema graph -- the same predicate
+    // the endpoint applies -- and every other unscoped refusal (an untyped
+    // star, a data query with a named rewrite) is a refusal the pipeline
+    // stands by, not an answer. Matched on the error's variant, not on the
+    // sentence's prefix: the prefix covers both.
+    let (refinement, refusal, schema_route) = match &execution {
+        Ok(execution) => (execution.refinement.clone(), None, false),
         Err(why) => {
-            let refusal = if why.starts_with("Query is unscoped") {
+            let schema_route = matches!(why, ScopeError::Unscoped { .. })
+                && crate::sparql_graph_clauses::reads_only_the_schema_graph_of(query, dataset);
+            let refusal = if schema_route {
                 format!("Answered by the schema-graph route — the query scopes no record — {why}")
             } else {
                 format!("Refused by the pipeline — {why}")
@@ -1453,15 +1472,24 @@ pub fn pretty_plan_text(
                     }),
                 },
                 Some(refusal),
+                schema_route,
             )
         }
     };
-    let declined = crate::sparql_rules::declined(&plan, schema, &visible);
+    // The tree is the artifact's own refined plan when the pipeline produced
+    // one -- the plan the verdict describes -- and the plan the rules derived
+    // when it refused, or when no refined plan exists at all (review Opus 6).
+    let tree = match &execution {
+        Ok(execution) => execution.refined_plan.clone().unwrap_or(plan),
+        Err(_) => plan,
+    };
+    let declined = crate::sparql_rules::declined(&tree, schema, &visible);
     Ok(crate::sparql_plan_pretty::render(
-        &plan,
+        &tree,
         &refinement,
         &declined,
         refusal.as_deref(),
+        schema_route,
     ))
 }
 
@@ -1735,6 +1763,9 @@ pub fn plan_query_refined(
         obligations,
         // Decided by `answers_alone` below; both arms overwrite it.
         refinement: Refinement::Used(None),
+        // The tree the pretty printout renders: the plan this artifact is
+        // being derived from, lifts and all.
+        refined_plan: Some(refined.clone()),
         dataset: dataset.clone(),
         query: parsed.clone(),
     };
@@ -1876,7 +1907,11 @@ pub(crate) fn rows_route(
             engine.causes = scoped.inexact.iter().cloned().collect();
         }
     }
-    Ok(placement.plan)
+    // The tree the pretty printout renders: the placed plan the statement was
+    // read from, not a re-derivation of it (review Opus 6).
+    let mut plan = placement.plan;
+    plan.refined_plan = Some(placement.working);
+    Ok(plan)
 }
 
 /// A rows-route plan, with the refined plan it was placed from -- the
@@ -2116,6 +2151,7 @@ pub(crate) fn rows_placement(
         residual: Vec::new(),
         obligations: obligations.to_vec(),
         refinement: Refinement::UsedRows(note),
+        refined_plan: None,
         dataset: dataset.clone(),
         query: parsed.clone(),
     };
@@ -2636,6 +2672,9 @@ fn fetch_only(
             why,
             narrowings: Box::new(narrowings),
         },
+        // The tree the pretty printout renders, when a refined plan exists:
+        // the one the narrowing proof was made on.
+        refined_plan: refined.map(|(plan, _)| plan.clone()),
         dataset: dataset.clone(),
         query: query.clone(),
     }
@@ -4498,6 +4537,7 @@ classes:
             }],
             residual: vec![1],
             refinement: Refinement::Used(None),
+            refined_plan: None,
             dataset: crate::sparql_dataset::default_dataset().clone(),
             query: parse_query("SELECT * WHERE { ?s ?p ?o }", None).unwrap(),
         };
@@ -4690,6 +4730,7 @@ classes:
             }],
             residual: Vec::new(),
             refinement: Refinement::UsedAlone("hand-built".to_owned()),
+            refined_plan: None,
             dataset: crate::sparql_dataset::default_dataset().clone(),
             query: parsed.clone(),
         };

@@ -378,6 +378,16 @@ pub fn reads_only_the_schema_graph(
     schema_view: &SchemaView,
     dataset: &DatasetSpec,
 ) -> bool {
+    let Ok(parsed) = crate::sparql_scoper::parse_query(query, Some(schema_view)) else {
+        return false;
+    };
+    reads_only_the_schema_graph_of(&parsed, dataset)
+}
+
+/// [`reads_only_the_schema_graph`] over an already-parsed query, for callers
+/// that hold the algebra rather than the text (the pretty printout's refusal
+/// classification, review N1).
+pub fn reads_only_the_schema_graph_of(parsed: &spargebra::Query, dataset: &DatasetSpec) -> bool {
     use crate::sparql_dataset::{GraphReads, QueryGraphs};
     use spargebra::Query;
     use spargebra::algebra::GraphPattern;
@@ -452,10 +462,7 @@ pub fn reads_only_the_schema_graph(
         }
     }
 
-    let Ok(parsed) = crate::sparql_scoper::parse_query(query, Some(schema_view)) else {
-        return false;
-    };
-    let pattern = match &parsed {
+    let pattern = match parsed {
         Query::Select { pattern, .. }
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. }
@@ -467,7 +474,7 @@ pub fn reads_only_the_schema_graph(
     // endpoint does not serve, and a query reading only that has no scope and
     // no answer here -- which is what the unscoped refusal already says.
     // A query that reads several data graphs is refused elsewhere.
-    let Ok(graphs) = QueryGraphs::new(dataset, &parsed) else {
+    let Ok(graphs) = QueryGraphs::new(dataset, parsed) else {
         return false;
     };
     let reads_the_schema_graph = |name: &NamedNodePattern| match name {

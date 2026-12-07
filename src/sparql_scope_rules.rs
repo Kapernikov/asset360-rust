@@ -403,6 +403,7 @@ mod tests {
                 residual: Vec::new(),
                 obligations: plan.obligations.clone(),
                 refinement: crate::sparql_plan::Refinement::UsedAlone(String::new()),
+                refined_plan: None,
                 dataset: crate::sparql_dataset::default_dataset().clone(),
                 query: crate::sparql_scoper::parse_query("SELECT * WHERE { ?s ?p ?o }", None)
                     .unwrap(),

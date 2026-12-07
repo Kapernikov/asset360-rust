@@ -89,6 +89,7 @@ dependencies = [
  "serde_yml",
  "spargebra",
  "spargeo",
+ "unicode-width",
  "wasm-bindgen",
 ]
 
