@@ -558,7 +558,7 @@ classes:
             plan.contains("directType"),
             "the plan names the direct type:\n{plan}"
         );
-        assert!(!plan.contains("antijoin"), "{plan}");
+        assert!(!plan.contains("anti-join"), "{plan}");
         // The ledger stayed balanced: `refine` checked it.
     }
 
@@ -610,7 +610,7 @@ classes:
         );
         assert!(fired, "{plan}");
         assert!(
-            !plan.contains("directType") && !plan.contains("antijoin"),
+            !plan.contains("directType") && !plan.contains("anti-join"),
             "{plan}"
         );
         assert!(plan.contains("?s a ?t"), "{plan}");
@@ -628,7 +628,7 @@ classes:
             &canonical(G),
         );
         assert!(!fired, "{plan}");
-        assert!(plan.contains("antijoin"), "{plan}");
+        assert!(plan.contains("anti-join"), "{plan}");
     }
 
     /// The anti-join sits above a join with another read: the rewrite edits
@@ -674,7 +674,7 @@ classes:
                 &format!("SELECT ?s ?t WHERE {{ {left} {not_exists} }}"),
             );
             assert!(!fired, "{left}:\n{plan}");
-            assert!(plan.contains("antijoin"), "{left}:\n{plan}");
+            assert!(plan.contains("anti-join"), "{left}:\n{plan}");
         }
     }
 
@@ -687,7 +687,7 @@ classes:
             &canonical("https://other/g"),
         );
         assert!(!fired, "{plan}");
-        assert!(plan.contains("antijoin"), "{plan}");
+        assert!(plan.contains("anti-join"), "{plan}");
     }
 
     #[test]
@@ -772,7 +772,7 @@ classes:
             &canonical(ASSERTED),
         );
         assert!(!fired, "{plan}");
-        assert!(plan.contains("antijoin"), "{plan}");
+        assert!(plan.contains("anti-join"), "{plan}");
     }
 
     /// Condition 3 of the proof rests on this: `rdfs:subClassOf+` over what

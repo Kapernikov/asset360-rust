@@ -1321,12 +1321,21 @@ pub fn naive_plan_text(query: &Query, dataset: &DatasetSpec) -> Result<String, S
         .map_err(|e| e.to_string())
 }
 
-/// The refined plan for a query, as text.
+/// The refined plan for a query, as one page: what the pipeline decided to
+/// do with it (the route and the verdict), then the plan it decided on, as
+/// `Plan`'s `Display` prints it, then the rules that declined.
 ///
-/// For diagnostics only, and it exists because a fallback hides its own
-/// evidence: the artifact `plan_query_refined` returns carries the scoper's
-/// operators, so the plan that was rejected is gone by the time anyone reads
-/// the reason. This is that plan.
+/// For diagnostics, and it exists because a fallback hides its own evidence:
+/// the artifact `plan_query_refined` returns carries the scoper's operators,
+/// so the plan that was rejected is gone by the time anyone reads the reason.
+/// This is that plan, and the reason beside it.
+///
+/// The plan is the one production derived, handed back by the pipeline itself
+/// ([`plan_query_traced`]), so the plan and the verdict are one run's. A
+/// refusal after refinement -- an unscoped query, a recorded star the refined
+/// plan did not type -- is a verdict, not an error: the page shows the plan
+/// the rules derived and says what became of it. A refusal before refinement
+/// has no plan to show and is the error.
 ///
 /// `dataset` says which graphs the endpoint serves, and it is a parameter here
 /// for the same reason it is one everywhere else: it decides which rules exist
@@ -1348,9 +1357,7 @@ pub fn refined_plan_text(
     // The refusals production gives before it refines anything: the same two
     // calls, in the same order, as `plan_query_refined`. A query refused here
     // has no plan to show -- printing one would be printing a plan production
-    // never returns. A refusal that comes after refinement (`resolve`'s
-    // unscoped star) is deliberately not repeated: the refined plan is the
-    // evidence for it.
+    // never returns.
     obligations_of(&parsed).map_err(|e| e.to_string())?;
     match crate::sparql_scoper::scope_query(
         &parsed,
@@ -1365,17 +1372,62 @@ pub fn refined_plan_text(
         Err(refusal) => return Err(refusal.to_string()),
     }
     let naive = crate::sparql_refine::naive_plan(&parsed, dataset).map_err(|e| e.to_string())?;
-    // The plan production builds: with the lifts when they reach the rows
-    // route, without them otherwise (see `plan_query_refined`).
-    let lifts = plan_query_refined(&parsed, schema, dataset, Finishing::Rows)
-        .is_ok_and(|plan| matches!(plan.refinement, Refinement::UsedRows(_)));
     let visible = dataset.read_by(&parsed);
-    let rules = refine_rules(schema, &visible, lifts);
-    let borrowed: Vec<&dyn crate::sparql_rules::Rule> =
-        rules.iter().map(|rule| rule.as_ref()).collect();
-    let mut plan = naive;
-    crate::sparql_rules::refine(&mut plan, &borrowed).map_err(|failure| failure.to_string())?;
-    Ok(with_declined(&plan, schema, &visible))
+    // Which sentence an unscoped refusal gets is the endpoint's own question,
+    // asked the endpoint's own way (review N1): the schema-graph route answers
+    // a query only while it reads only the schema graph -- the same predicate
+    // the endpoint applies -- and every other unscoped refusal (an untyped
+    // star, a data query with a named rewrite) is a refusal the pipeline
+    // stands by, not an answer. Matched on the error's variant, not on the
+    // sentence's prefix: the prefix covers both.
+    let (refinement, refusal, schema_route, derived) =
+        match plan_query_traced(&parsed, schema, dataset, Finishing::Rows) {
+            Ok((execution, derived)) => (execution.refinement, None, false, derived),
+            Err(why) => {
+                let schema_route = matches!(why, ScopeError::Unscoped { .. })
+                    && crate::sparql_graph_clauses::reads_only_the_schema_graph_of(query, dataset);
+                let refusal = if schema_route {
+                    format!(
+                        "Answered by the schema-graph route — the query scopes no record — {why}"
+                    )
+                } else {
+                    format!("Refused by the pipeline — {why}")
+                };
+                (
+                    Refinement::Fallback {
+                        why: refusal.clone(),
+                        narrowings: Box::new(KeptNarrowings::default()),
+                    },
+                    Some(refusal),
+                    schema_route,
+                    None,
+                )
+            }
+        };
+    // The plan the pipeline derived, or -- when it refused after refinement,
+    // and so handed none back -- the plan the rules derive. That one is
+    // refined without lifts: the pipeline keeps them only on a route that
+    // answers.
+    let plan = match derived {
+        Some(plan) => plan,
+        None => {
+            let rules = refine_rules(schema, &visible, false);
+            let borrowed: Vec<&dyn crate::sparql_rules::Rule> =
+                rules.iter().map(|rule| rule.as_ref()).collect();
+            let mut plan = naive;
+            crate::sparql_rules::refine(&mut plan, &borrowed)
+                .map_err(|failure| failure.to_string())?;
+            plan
+        }
+    };
+    let declined = crate::sparql_rules::declined(&plan, schema, &visible);
+    Ok(crate::sparql_plan_pretty::render(
+        &plan,
+        &refinement,
+        &declined,
+        refusal.as_deref(),
+        schema_route,
+    ))
 }
 
 /// A refined plan's printout with its `declined` section: every rule whose
@@ -1386,19 +1438,10 @@ pub fn with_declined(
     schema: &SchemaView,
     dataset: &DatasetSpec,
 ) -> String {
-    let text = plan.to_string();
     let declined = crate::sparql_rules::declined(plan, schema, dataset);
-    if declined.is_empty() {
-        return text;
-    }
-    let mut section = String::from("  declined\n");
-    for (rule, node, why) in declined {
-        section.push_str(&format!("      {rule}  n{node}  {why}\n"));
-    }
-    match text.find("\nobligations\n") {
-        Some(at) => format!("{}{section}{}", &text[..at], &text[at..]),
-        None => format!("{text}{section}"),
-    }
+    let mut text = plan.to_string();
+    crate::sparql_plan_pretty::declined_section(plan, &declined, &mut text);
+    text
 }
 
 /// Which routes may finish a planned query.
@@ -1467,6 +1510,25 @@ pub fn plan_query_refined(
     dataset: &DatasetSpec,
     finishing: Finishing,
 ) -> Result<ExecutionPlan, ScopeError> {
+    plan_query_traced(query, schema_view, dataset, finishing).map(|(plan, _)| plan)
+}
+
+/// [`plan_query_refined`], and beside its artifact the refined plan the
+/// artifact was derived from: with the lifts when the pipeline kept them, the
+/// island's projection inserted when it took the rows route. `None` when no
+/// refined plan was derived (the naive builder could not make one, or a rule
+/// broke it).
+///
+/// The plan is handed back by move, never copied into the artifact: the
+/// artifact is what production runs, and a caller that wants to print the
+/// plan it ran from is the one that keeps it (the plan printout,
+/// [`refined_plan_text`]).
+pub(crate) fn plan_query_traced(
+    query: &Query,
+    schema_view: &SchemaView,
+    dataset: &DatasetSpec,
+    finishing: Finishing,
+) -> Result<(ExecutionPlan, Option<crate::sparql_refine::Plan>), ScopeError> {
     let rows_route = finishing == Finishing::Rows;
     // Before anything reads a predicate or a type: one slot has two
     // legitimate IRIs when it declares a `slot_uri`, one class when it declares
@@ -1509,13 +1571,16 @@ pub fn plan_query_refined(
         // partial refusal is partial in what the *rules* proved.
         Err(error) => {
             let scoped = resolve(&parsed, schema_view, dataset, &recorded, None)?;
-            return Ok(fetch_only(
-                obligations,
-                &scoped,
-                error.to_string(),
+            return Ok((
+                fetch_only(
+                    obligations,
+                    &scoped,
+                    error.to_string(),
+                    None,
+                    dataset,
+                    &parsed,
+                ),
                 None,
-                dataset,
-                &parsed,
             ));
         }
     };
@@ -1566,7 +1631,7 @@ pub fn plan_query_refined(
                 settled = Some(lifted);
             } else {
                 let scoped = resolve(&parsed, schema_view, dataset, &recorded, Some(&lifted))?;
-                if let Ok(plan) = self::rows_route(
+                if let Ok((plan, placed)) = self::rows_route(
                     &obligations,
                     &lifted,
                     &parsed,
@@ -1574,7 +1639,7 @@ pub fn plan_query_refined(
                     dataset_in_force,
                     &scoped,
                 ) {
-                    return Ok(plan);
+                    return Ok((plan, Some(placed)));
                 }
             }
         }
@@ -1595,13 +1660,16 @@ pub fn plan_query_refined(
         // for -- the invariant that would have vouched for them is the one
         // that failed. Refuse them all.
         let scoped = resolve(&parsed, schema_view, dataset, &recorded, None)?;
-        return Ok(fetch_only(
-            obligations,
-            &scoped,
-            format!("a rule broke the plan: {failure}"),
+        return Ok((
+            fetch_only(
+                obligations,
+                &scoped,
+                format!("a rule broke the plan: {failure}"),
+                None,
+                dataset,
+                &parsed,
+            ),
             None,
-            dataset,
-            &parsed,
         ));
     }
     // `resolve`: every recorded star is typed from the refined plan's scan
@@ -1623,14 +1691,15 @@ pub fn plan_query_refined(
             // plan as one statement, which says nothing about whether an
             // individual narrowing holds of every answer -- so the refined
             // plan comes along and each narrowing is judged on its own.
-            return Ok(fetch_only(
+            let plan = fetch_only(
                 obligations,
                 &scoped,
                 format!("not lowerable: {refusal}"),
                 Some((&refined, schema_view)),
                 dataset,
                 &parsed,
-            ));
+            );
+            return Ok((plan, Some(refined)));
         }
     };
 
@@ -1678,7 +1747,7 @@ pub fn plan_query_refined(
                     dataset_in_force,
                     &scoped,
                 ) {
-                    Ok(rows) => return Ok(rows),
+                    Ok((rows, placed)) => return Ok((rows, Some(placed))),
                     Err(rows_why) => {
                         format!("{why}; the engine cannot finish over rows: {rows_why}")
                     }
@@ -1715,7 +1784,7 @@ pub fn plan_query_refined(
             plan.refinement = Refinement::Used(Some(why));
         }
     }
-    Ok(plan)
+    Ok((plan, Some(refined)))
 }
 
 /// The rule list the planner refines with: tier one, and -- with `lifts`
@@ -1774,7 +1843,7 @@ pub(crate) fn rows_route(
     schema_view: &SchemaView,
     dataset: &DatasetSpec,
     scoped: &crate::sparql_scoper::QueryPlan,
-) -> Result<ExecutionPlan, String> {
+) -> Result<(ExecutionPlan, crate::sparql_refine::Plan), String> {
     let mut placement = rows_placement(
         obligations,
         refined,
@@ -1789,7 +1858,9 @@ pub(crate) fn rows_route(
             engine.causes = scoped.inexact.iter().cloned().collect();
         }
     }
-    Ok(placement.plan)
+    // The placed plan the statement was read from goes back beside the
+    // artifact, for a caller that prints it; production drops it.
+    Ok((placement.plan, placement.working))
 }
 
 /// A rows-route plan, with the refined plan it was placed from -- the
@@ -4450,9 +4521,9 @@ classes:
         let refined = plan_texts_of(&query, &sv, crate::sparql_dataset::default_dataset())
             .1
             .expect("this shape refines");
-        assert!(refined.contains("[S]"), "no SQL in:\n{refined}");
+        assert!(refined.contains("▦ sql"), "no SQL in:\n{refined}");
         assert!(
-            refined.contains("place.coords.lat→?lat"),
+            refined.contains("place.coords.lat ⟶ ?lat"),
             "the nested read is not in the plan:\n{refined}"
         );
     }
@@ -4482,15 +4553,15 @@ classes:
         assert_ne!(naive, refined, "refinement moved nothing");
         // The naive plan is the engine's throughout; the refined one is not.
         assert!(
-            naive.contains("[E]"),
+            naive.contains("⚙ engine"),
             "naive plan should be all engine:\n{naive}"
         );
         assert!(
-            !naive.contains("[S]"),
+            !naive.contains("▦ sql"),
             "naive plan should have no SQL:\n{naive}"
         );
         assert!(
-            refined.contains("[S]"),
+            refined.contains("▦ sql"),
             "refined plan should reach SQL:\n{refined}"
         );
         // Same demands, before and after.

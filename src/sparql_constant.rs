@@ -889,11 +889,16 @@ pub(crate) mod tests {
         .1
         .unwrap();
         assert!(
-            refined.contains("lowered as c1, key ?t: enum→code, 1 kept, 2 outside enum [S]"),
+            refined.lines().any(|line| line
+                .contains("lowered as c1, key ?t: enum→code, 1 kept, 2 outside enum")
+                && line.contains("▦ sql")),
             "{refined}"
         );
         assert!(
-            refined.contains("by value ?t (signalType, enum→code)  [S]"),
+            refined
+                .lines()
+                .any(|line| line.contains("by value ?t (signalType, enum→code)")
+                    && line.contains("▦ sql")),
             "{refined}"
         );
         let plan = crate::sparql_plan::plan_of(
@@ -940,11 +945,13 @@ pub(crate) mod tests {
         )
         .1
         .unwrap();
-        assert!(refined.contains("  declined\n"), "{refined}");
+        assert!(refined.contains("\ndeclined\n"), "{refined}");
+        // The declined line names the nodes by their tree labels: the table,
+        // and the projection that reads ?t optionally.
         assert!(
             refined.contains(
-                "lower_constant_relation  n2  K1: ?t is in scope in n1 but not bound in every \
-                 solution (optional read)"
+                "lower_constant_relation  values ?t ?typeNl × 3 row(s)  K1: ?t is in scope in \
+                 project ?s ?t but not bound in every solution (optional read)"
             ),
             "{refined}"
         );

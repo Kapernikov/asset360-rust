@@ -36,6 +36,9 @@ oxrdf = { version = "0.3", optional = true }
 # feature) — without this pin, feature sets that drop sparql-endpoint (e.g. wasm)
 # lose the variant and every match arm referencing it fails to compile.
 spargebra = { version = "0.4", features = ["sep-0006"] }
+# Display width for the pretty printout's fixed tag column: char counts are
+# wrong for CJK labels and emoji-presentation `⚙` (review Qwen 6).
+unicode-width = "0.2"
 oxigraph = { version = "0.5.12", optional = true, default-features = false }
 spargeo = { version = "0.5.6", optional = true }
 

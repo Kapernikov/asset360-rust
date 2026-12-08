@@ -10870,7 +10870,7 @@ mod inline_type_match {
             let plan = refine_and_check(&query);
             let text = plan.to_string();
             assert!(
-                !text.contains(&format!("scan      asset360:{class}")),
+                !text.contains(&format!("scan asset360:{class}")),
                 "the element is not a record to scan:\n{text}"
             );
             assert!(
@@ -10955,9 +10955,9 @@ mod inline_type_match {
         .unwrap();
         crate::sparql_rules::refine(&mut plan, &borrowed).unwrap();
         let text = plan.to_string();
-        assert!(!text.contains("scan      irsm:SpotLocation"), "{text}");
+        assert!(!text.contains("scan irsm:SpotLocation"), "{text}");
         assert!(
-            !text.contains("match     ?loc a irsm:SpotLocation")
+            !text.contains("match ?loc a irsm:SpotLocation")
                 && text.contains("locations.typeURI[each] = <"),
             "the type is a designator condition on the folded collection:\n{text}"
         );
@@ -10996,12 +10996,12 @@ mod inline_type_match {
         // the same graph, whose inference decides.
         let asserted = refined(A, A);
         assert!(
-            asserted.contains("match     ?p a asset360:Place"),
+            asserted.contains("match ?p a asset360:Place"),
             "asserted: the element may name no designator, the engine keeps it:\n{asserted}"
         );
         let inferred = refined(I, I);
         assert!(
-            !inferred.contains("match     ?p a asset360:Place"),
+            !inferred.contains("match ?p a asset360:Place"),
             "inferred: every element is a place, the triple is discharged:\n{inferred}"
         );
         // Two data graphs are refused.
@@ -11136,11 +11136,11 @@ mod inline_type_match {
             ));
             let text = plan.to_string();
             assert!(
-                !text.contains(&format!("scan      asset360:{class}")),
+                !text.contains(&format!("scan asset360:{class}")),
                 "{class} is not a record to scan:\n{text}"
             );
             assert!(
-                text.contains(&format!("match     ?p a asset360:{class}")),
+                text.contains(&format!("match ?p a asset360:{class}")),
                 "the triple stays for the engine:\n{text}"
             );
         }
@@ -11338,7 +11338,7 @@ mod direct_type {
             Executor::Sql,
             "{plan}"
         );
-        assert!(plan.to_string().contains("type→?t"), "{plan}");
+        assert!(plan.to_string().contains("type → ?t"), "{plan}");
         // The family is untouched: narrowing is a condition, not a class edit.
         assert!(plan.scan_classes_agree(&schema).is_ok(), "{plan}");
         assert!(classes.len() > 1, "{classes:?}");
@@ -11434,7 +11434,7 @@ mod direct_type {
             ],
             "not distinct: one row per inferred type\n{plan}"
         );
-        assert!(plan.to_string().contains("type→?_type_of_s"), "{plan}");
+        assert!(plan.to_string().contains("type → ?_type_of_s"), "{plan}");
         assert!(
             plan.nodes.iter().all(|node| node.executor == Executor::Sql),
             "the table is a constant the statement joins:\n{plan}"

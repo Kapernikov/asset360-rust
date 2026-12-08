@@ -2042,6 +2042,17 @@ pub(crate) mod tests {
              BIND(STRAFTER(STR(?e), \"/track/\") AS ?tail) }} }} ORDER BY ?name LIMIT 10"
         );
         let refined = printout(&query, &schema);
+        // The rewrites print with every node named by its tree label: no
+        // `⟦key⟧` reference and no `n<id>` survives the rendering.
+        let rewrites = &refined[refined.find("\nrewrites\n").expect(&refined)..];
+        assert!(!rewrites.contains('⟦'), "{rewrites}");
+        let chars: Vec<char> = rewrites.chars().collect();
+        let node_id = chars.windows(3).any(|w| {
+            !(w[0].is_alphanumeric() || w[0] == '_' || w[0] == '?' || w[0] == '$')
+                && w[1] == 'n'
+                && w[2].is_ascii_digit()
+        });
+        assert!(!node_id, "a node id survives:\n{rewrites}");
         let r2 = refined.find("R2  ").expect(&refined);
         let r3 = refined.find("R3  ").expect(&refined);
         assert!(r2 < r3, "R2 fires before R3:\n{refined}");

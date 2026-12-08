@@ -56,6 +56,7 @@ pub mod sparql_optional_binding;
 pub mod sparql_oracle;
 pub(crate) mod sparql_paths;
 pub mod sparql_plan;
+pub(crate) mod sparql_plan_pretty;
 pub mod sparql_pushdown;
 pub mod sparql_refine;
 pub mod sparql_restrict;
@@ -4282,7 +4283,9 @@ fn py_plan_query_refined(
 ///     dataset: The :class:`DatasetSpec` the endpoint serves.
 ///
 /// Returns:
-///     str: the plan, one line per node, with the obligation ledger.
+///     str: the plan as a tree (scans and matches as leaves, each node tagged
+///     with its executor and the obligations it discharges), then the
+///     obligations. The same printout :func:`refined_plan_text` gives its plan.
 ///
 /// Raises:
 ///     ValueError: the query does not parse or cannot be represented.
@@ -4298,12 +4301,14 @@ fn py_naive_plan_text(query: &str, dataset: PyDatasetSpec) -> PyResult<String> {
 #[pyfunction]
 #[pyo3(name = "refined_plan_text")]
 #[pyo3(signature = (query, schema_view, dataset))]
-/// The refined plan for a query, as the text the Rust tests print.
+/// The refined plan for a query, with what the pipeline decided to do with it.
 ///
 /// Diagnostics, and the one thing the `ExecutionPlan` artifact cannot show: on
 /// a fallback the artifact carries the scoper's operators, so the plan that was
-/// rejected leaves no trace beyond `refinement_reason`. This is that plan, and
-/// its `declined` section names the rule that did not fire and why.
+/// rejected leaves no trace beyond `refinement_reason`. This is that plan, the
+/// verdict beside it, and a `declined` section naming the rules that did not
+/// fire and why. A query the pipeline refuses after refinement prints its
+/// plan with the refusal as the verdict, rather than raising.
 ///
 /// Args:
 ///     query: SPARQL query string.
@@ -4313,10 +4318,13 @@ fn py_naive_plan_text(query: &str, dataset: PyDatasetSpec) -> PyResult<String> {
 ///         production serves.
 ///
 /// Returns:
-///     str: the plan, one line per node, with the obligation ledger.
+///     str: one page: the route and the verdict, the plan in the same tree
+///     :func:`naive_plan_text` prints, and the declined rules when there are
+///     any.
 ///
 /// Raises:
-///     ValueError: the query does not parse or cannot be represented.
+///     ValueError: the query does not parse, or is refused before any plan is
+///     made.
 fn py_refined_plan_text(
     py: Python<'_>,
     query: &str,

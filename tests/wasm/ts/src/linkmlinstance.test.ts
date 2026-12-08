@@ -191,7 +191,7 @@ describe('LinkMLInstance wasm bindings', () => {
     const view = asset360.loadSchemaView(SCHEMA_YAML);
     const instance = view.loadInstanceFromJson('Person', PERSON_JSON);
 
-    const ttl = instance.toTurtle();
+    const ttl = instance.toTurtle(undefined);
     expect(ttl).to.be.a('string');
     expect(ttl).to.include('@prefix');
     expect(ttl).to.include('ex:name');
