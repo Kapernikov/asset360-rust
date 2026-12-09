@@ -29,6 +29,7 @@ impl MiniJinjaEnvironment {
     pub fn new() -> Self {
         let mut inner = mj::Environment::new();
         minijinja_contrib::add_to_environment(&mut inner);
+        inner.add_filter("wkt_point_coordinates", wkt_point_coordinates);
         Self { inner }
     }
 
@@ -271,5 +272,131 @@ fn create_js_callback(func: Function) -> impl Fn(&[Value]) -> Result<Value, Erro
             )
         })?;
         Ok(ctx)
+    }
+}
+
+/// `wkt | wkt_point_coordinates` gives `{longitude, latitude}` of a WKT point
+/// in EPSG:4326 (`POINT(lon lat)`, optionally prefixed with `SRID=4326;`).
+/// None, undefined or an empty string gives none; any other value is an error.
+fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
+    if value.is_none() || value.is_undefined() {
+        return Ok(Value::from(()));
+    }
+    let Some(raw) = value.as_str() else {
+        return Err(invalid_wkt_point(&value.to_string()));
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Value::from(()));
+    }
+    let (longitude, latitude) = parse_wgs84_wkt_point(raw).ok_or_else(|| invalid_wkt_point(raw))?;
+    let mut map = BTreeMap::new();
+    map.insert("longitude".to_string(), Value::from(longitude));
+    map.insert("latitude".to_string(), Value::from(latitude));
+    Ok(Value::from(map))
+}
+
+fn parse_wgs84_wkt_point(raw: &str) -> Option<(f64, f64)> {
+    let geometry = match raw.split_once(';') {
+        Some((srid, geometry)) => {
+            let (key, code) = srid.trim().split_once('=')?;
+            if !key.trim().eq_ignore_ascii_case("SRID") || code.trim() != "4326" {
+                return None;
+            }
+            geometry.trim()
+        }
+        None => raw,
+    };
+    let keyword = geometry.get(..5)?;
+    if !keyword.eq_ignore_ascii_case("POINT") {
+        return None;
+    }
+    let body = geometry[5..].trim();
+    let inner = body.strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = inner.split_whitespace();
+    let longitude: f64 = parts.next()?.parse().ok()?;
+    let latitude: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(-180.0..=180.0).contains(&longitude)
+        || !(-90.0..=90.0).contains(&latitude)
+    {
+        return None;
+    }
+    Some((longitude, latitude))
+}
+
+fn invalid_wkt_point(raw: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidOperation,
+        format!("wkt_point_coordinates: not a WKT point in EPSG:4326: {raw}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(template: &str, wkt: Value) -> Result<String, Error> {
+        let mut env = mj::Environment::new();
+        env.add_filter("wkt_point_coordinates", wkt_point_coordinates);
+        env.render_str(template, mj::context! { wkt })
+    }
+
+    const COORDINATES: &str = "{% set p = wkt | wkt_point_coordinates %}{% if p %}{{ p.longitude }} {{ p.latitude }}{% else %}none{% endif %}";
+
+    #[test]
+    fn reads_longitude_and_latitude_by_name() {
+        for wkt in [
+            "SRID=4326;POINT(4.35 50.85)",
+            "POINT(4.35 50.85)",
+            " srid=4326 ; point ( 4.35  50.85 ) ",
+        ] {
+            assert_eq!(
+                render(COORDINATES, Value::from(wkt)).unwrap(),
+                "4.35 50.85",
+                "{wkt}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_value_gives_none() {
+        for wkt in [
+            Value::from(()),
+            Value::UNDEFINED,
+            Value::from(""),
+            Value::from("  "),
+        ] {
+            assert_eq!(render(COORDINATES, wkt).unwrap(), "none");
+        }
+    }
+
+    #[test]
+    fn falls_back_to_the_second_point_when_the_first_is_missing() {
+        let mut env = mj::Environment::new();
+        env.add_filter("wkt_point_coordinates", wkt_point_coordinates);
+        let out = env
+            .render_str(
+                "{% set p = (gps | wkt_point_coordinates) or (kpm | wkt_point_coordinates) %}{{ p.latitude }}",
+                mj::context! { gps => Value::from(()), kpm => "SRID=4326;POINT(4.4 51.2)" },
+            )
+            .unwrap();
+        assert_eq!(out, "51.2");
+    }
+
+    #[test]
+    fn malformed_or_other_crs_is_an_error() {
+        for wkt in [
+            "SRID=31370;POINT(150000 170000)",
+            "POINT(150000 170000)",
+            "POINT(4.35)",
+            "POINT(4.35 50.85 12)",
+            "POINT EMPTY",
+            "POLYGON((0 0,1 0,1 1,0 0))",
+            "not wkt",
+        ] {
+            assert!(render(COORDINATES, Value::from(wkt)).is_err(), "{wkt}");
+        }
+        assert!(render(COORDINATES, Value::from(42)).is_err());
     }
 }
