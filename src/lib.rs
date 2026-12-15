@@ -32,6 +32,7 @@ use crate::blame::{Asset360ChangeMeta, ChangeStage};
 pub mod backward_solver;
 pub mod blame;
 pub mod constraint_set;
+pub mod crs;
 pub mod foreign_references;
 pub mod forward_eval;
 pub mod predicate;
