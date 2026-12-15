@@ -72,6 +72,7 @@ communication: assertive and informal. be a good sparring partner. disagree with
   Do not reintroduce a string round trip or a term conversion.
 - GeoSPARQL functions come from the `spargeo` crate, not oxigraph, and are
   registered on the evaluator. They read geometry **only** from literals
-  typed `geo:wktLiteral` / `geo:geoJSONLiteral` in CRS84 — a plain
-  `xsd:string` makes the function return unbound and the filter silently
-  false.
+  typed `geo:wktLiteral` / `geo:geoJSONLiteral` — a plain `xsd:string` makes
+  the function return unbound and the filter silently false. `spargeo` reads
+  only CRS84; `sparql_executor::lambert_aware` wraps every function so it
+  also reads Lambert 2008 (EPSG:3812), converting through `src/crs.rs`.
