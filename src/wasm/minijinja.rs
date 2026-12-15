@@ -285,11 +285,12 @@ fn create_js_callback(func: Function) -> impl Fn(&[Value]) -> Result<Value, Erro
 /// `POINT(lon lat)` without address, optionally prefixed with `SRID=4326;`).
 /// The pair the point is written in comes back as written; the converted
 /// pair is rounded to 7 decimals for degrees and 2 for metres (about 1 cm).
+/// A pole has no `x` and `y`: the projection is undefined there.
 /// None, undefined or an empty string gives none; any other value is an error.
 fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
     use crate::crs::{
-        Crs, DEGREE_DECIMALS, LAMBERT_DECIMALS, lambert2008_to_lon_lat, lon_lat_to_lambert2008,
-        round_to,
+        Crs, DEGREE_DECIMALS, LAMBERT_DECIMALS, lambert2008_to_lon_lat, lon_lat_in_range,
+        lon_lat_to_lambert2008, round_to,
     };
     if value.is_none() || value.is_undefined() {
         return Ok(Value::from(()));
@@ -302,37 +303,37 @@ fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
         return Ok(Value::from(()));
     }
     let (crs, first, second) = parse_wkt_point(raw).ok_or_else(|| invalid_wkt_point(raw))?;
-    let (longitude, latitude, x, y) = match crs {
+    let (longitude, latitude, lambert) = match crs {
         Crs::Crs84 => {
-            let (x, y) = lon_lat_to_lambert2008(first, second);
-            (
-                first,
-                second,
-                round_to(x, LAMBERT_DECIMALS),
-                round_to(y, LAMBERT_DECIMALS),
-            )
+            // The projection is undefined at the poles: no x and y there.
+            let lambert = lon_lat_in_range(first, second).then(|| {
+                let (x, y) = lon_lat_to_lambert2008(first, second);
+                (round_to(x, LAMBERT_DECIMALS), round_to(y, LAMBERT_DECIMALS))
+            });
+            (first, second, lambert)
         }
         Crs::Lambert2008 => {
             let (longitude, latitude) = lambert2008_to_lon_lat(first, second);
             (
                 round_to(longitude, DEGREE_DECIMALS),
                 round_to(latitude, DEGREE_DECIMALS),
-                first,
-                second,
+                Some((first, second)),
             )
         }
     };
     let mut map = BTreeMap::new();
     map.insert("longitude".to_string(), Value::from(longitude));
     map.insert("latitude".to_string(), Value::from(latitude));
-    map.insert("x".to_string(), Value::from(x));
-    map.insert("y".to_string(), Value::from(y));
+    if let Some((x, y)) = lambert {
+        map.insert("x".to_string(), Value::from(x));
+        map.insert("y".to_string(), Value::from(y));
+    }
     Ok(Value::from(map))
 }
 
 /// The system and the two numbers of a WKT point, checked for range.
 fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
-    use crate::crs::{Crs, lon_lat_in_range, split_wkt_literal};
+    use crate::crs::{Crs, split_wkt_literal};
     let (crs, geometry) = match raw.split_once(';') {
         Some((srid, geometry)) => {
             let (key, code) = srid.trim().split_once('=')?;
@@ -353,7 +354,7 @@ fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
     let first: f64 = parts.next()?.parse().ok()?;
     let second: f64 = parts.next()?.parse().ok()?;
     let in_range = match crs {
-        Crs::Crs84 => lon_lat_in_range(first, second),
+        Crs::Crs84 => (-180.0..=180.0).contains(&first) && (-90.0..=90.0).contains(&second),
         Crs::Lambert2008 => first.is_finite() && second.is_finite(),
     };
     if parts.next().is_some() || !in_range {
@@ -422,6 +423,19 @@ mod tests {
                 "{wkt}"
             );
         }
+    }
+
+    /// A pole is a valid CRS84 point; Lambert 2008 has no x and y for it.
+    #[test]
+    fn a_pole_has_longitude_and_latitude_only() {
+        assert_eq!(
+            render(
+                "{% set p = wkt | wkt_point_coordinates %}{{ p.latitude }} {% if p.x is defined %}x{% else %}no x{% endif %}",
+                Value::from("POINT(0 90)")
+            )
+            .unwrap(),
+            "90.0 no x"
+        );
     }
 
     #[test]
