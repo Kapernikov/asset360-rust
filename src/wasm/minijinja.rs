@@ -282,7 +282,7 @@ fn create_js_callback(func: Function) -> impl Fn(&[Value]) -> Result<Value, Erro
 /// Reads a GeoSPARQL literal in Lambert 2008
 /// (`<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(x y)`) or in CRS84
 /// (`<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(lon lat)`, or
-/// `POINT(lon lat)` without address, optionally prefixed with `SRID=4326;`).
+/// `POINT(lon lat)` without address). EWKT (`SRID=…;POINT(…)`) is an error.
 /// The pair the point is written in comes back as written; the converted
 /// pair is rounded to 7 decimals for degrees and 2 for metres (about 1 cm).
 /// A pole has no `x` and `y`: the projection is undefined there.
@@ -334,16 +334,7 @@ fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
 /// The system and the two numbers of a WKT point, checked for range.
 fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
     use crate::crs::{Crs, split_wkt_literal};
-    let (crs, geometry) = match raw.split_once(';') {
-        Some((srid, geometry)) => {
-            let (key, code) = srid.trim().split_once('=')?;
-            if !key.trim().eq_ignore_ascii_case("SRID") || code.trim() != "4326" {
-                return None;
-            }
-            (Crs::Crs84, geometry.trim())
-        }
-        None => split_wkt_literal(raw)?,
-    };
+    let (crs, geometry) = split_wkt_literal(raw)?;
     let keyword = geometry.get(..5)?;
     if !keyword.eq_ignore_ascii_case("POINT") {
         return None;
@@ -385,9 +376,9 @@ mod tests {
     #[test]
     fn reads_longitude_and_latitude_by_name() {
         for wkt in [
-            "SRID=4326;POINT(4.35 50.85)",
             "POINT(4.35 50.85)",
-            " srid=4326 ; point ( 4.35  50.85 ) ",
+            "<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(4.35 50.85)",
+            " point ( 4.35  50.85 ) ",
         ] {
             assert_eq!(
                 render(COORDINATES, Value::from(wkt)).unwrap(),
@@ -414,7 +405,6 @@ mod tests {
         );
         for wkt in [
             "POINT(4.3517 50.8467)",
-            "SRID=4326;POINT(4.3517 50.8467)",
             "<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(4.3517 50.8467)",
         ] {
             assert_eq!(
@@ -457,7 +447,7 @@ mod tests {
         let out = env
             .render_str(
                 "{% set p = (gps | wkt_point_coordinates) or (kpm | wkt_point_coordinates) %}{{ p.latitude }}",
-                mj::context! { gps => Value::from(()), kpm => "SRID=4326;POINT(4.4 51.2)" },
+                mj::context! { gps => Value::from(()), kpm => "POINT(4.4 51.2)" },
             )
             .unwrap();
         assert_eq!(out, "51.2");
@@ -466,6 +456,7 @@ mod tests {
     #[test]
     fn malformed_or_other_crs_is_an_error() {
         for wkt in [
+            "SRID=4326;POINT(4.35 50.85)",
             "SRID=31370;POINT(150000 170000)",
             "SRID=3812;POINT(650000 670000)",
             "<http://www.opengis.net/def/crs/EPSG/0/31370> POINT(150000 170000)",
