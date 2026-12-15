@@ -888,9 +888,9 @@ impl Expr {
             // `geof:sfIntersects`, the same shape and the same two-refusal
             // literal check `sparql_scoper::lift_intersects` applies for the
             // fetch (`intersects_wkt_from_literal`): a constant not typed
-            // exactly `wktLiteral`, or one under a CRS other than CRS84,
-            // declines rather than lifting a statement the engine would
-            // answer differently. The one thing this route checks that the
+            // exactly `wktLiteral`, or one under a CRS other than CRS84 or
+            // Lambert 2008, declines rather than lifting a statement the
+            // engine would answer differently. The one thing this route checks that the
             // fetch-side lift does not need repeated here is the registry
             // gate (`crate::sparql_columns::broken_out_column`) -- that one
             // lives in `constants_are_the_columns_terms`, the only place in
