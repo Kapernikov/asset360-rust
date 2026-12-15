@@ -31,7 +31,7 @@ pub const LAMBERT_DECIMALS: usize = 2;
 pub const DEGREE_DECIMALS: usize = 7;
 
 /// A coordinate system a `wktLiteral` can be written in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Crs {
     /// Longitude then latitude, degrees.
     Crs84,
@@ -90,8 +90,22 @@ pub fn wkt_body_in_crs84(value: &str) -> Option<String> {
 /// under a centimetre.
 pub const MAX_SEGMENT_METRES: f64 = 500.0;
 
-/// The most pieces one edge is split into, whatever its length.
-const MAX_PIECES: usize = 10_000;
+/// The most vertices one WKT body may gain from splitting long edges: about
+/// 10,000 km of edges. Belgium's border gains about 3,000. A body that would
+/// gain more is refused, so a short query cannot make the server build a
+/// huge geometry.
+pub const MAX_ADDED_VERTICES: usize = 20_000;
+
+/// The Lambert 2008 coordinates read, in metres: the EPSG:3812 area of use
+/// plus about 50 km, the same range the consolidator frontend accepts.
+pub const LAMBERT_X_RANGE: std::ops::RangeInclusive<f64> = 440_000.0..=860_000.0;
+pub const LAMBERT_Y_RANGE: std::ops::RangeInclusive<f64> = 470_000.0..=840_000.0;
+
+/// Whether a Lambert 2008 X, Y lies in [`LAMBERT_X_RANGE`] and
+/// [`LAMBERT_Y_RANGE`].
+pub fn lambert_in_range(x: f64, y: f64) -> bool {
+    LAMBERT_X_RANGE.contains(&x) && LAMBERT_Y_RANGE.contains(&y)
+}
 
 /// Metres per degree of latitude, near enough to size the pieces of an edge.
 const METRES_PER_DEGREE: f64 = 111_320.0;
@@ -101,15 +115,18 @@ const METRES_PER_DEGREE: f64 = 111_320.0;
 /// vertices so that no segment is longer than [`MAX_SEGMENT_METRES`] before
 /// converting. The same system gives the body back as written.
 ///
-/// `None` when the body cannot be read, or a CRS84 coordinate is out of
-/// range for the projection.
+/// `None` when the body cannot be read, a coordinate is out of range (a
+/// Lambert 2008 one outside [`lambert_in_range`], a CRS84 one outside
+/// [`lon_lat_in_range`]), or splitting would add more than
+/// [`MAX_ADDED_VERTICES`].
 pub fn convert_wkt_body(body: &str, from: Crs, to: Crs, decimals: Option<usize>) -> Option<String> {
-    let pieces = |metres: f64| ((metres / MAX_SEGMENT_METRES).ceil() as usize).clamp(1, MAX_PIECES);
+    // Saturates for an absurd length; the vertex budget then refuses it.
+    let pieces = |metres: f64| ((metres / MAX_SEGMENT_METRES).ceil() as usize).max(1);
     match (from, to) {
         (Crs::Crs84, Crs::Crs84) | (Crs::Lambert2008, Crs::Lambert2008) => Some(body.to_owned()),
         (Crs::Lambert2008, Crs::Crs84) => rewrite_wkt(
             body,
-            &mut |x, y| Some(lambert2008_to_lon_lat(x, y)),
+            &mut |x, y| lambert_in_range(x, y).then(|| lambert2008_to_lon_lat(x, y)),
             decimals,
             Some(&|a: &[f64], b: &[f64]| pieces((b[0] - a[0]).hypot(b[1] - a[1]))),
         ),
@@ -146,7 +163,8 @@ type Pieces<'a> = &'a dyn Fn(&[f64], &[f64]) -> usize;
 /// [`map_wkt_coordinates`], with each segment of a line or ring split into
 /// `pieces(previous, next)` equal parts before converting. Point lists
 /// (`POINT`, `MULTIPOINT`) are never split. Interpolated tuples interpolate
-/// every ordinate, Z and M included.
+/// every ordinate, Z and M included. `None` once more than
+/// [`MAX_ADDED_VERTICES`] would be added.
 fn rewrite_wkt(
     body: &str,
     convert: &mut dyn FnMut(f64, f64) -> Option<(f64, f64)>,
@@ -158,6 +176,7 @@ fn rewrite_wkt(
     let mut open: Vec<bool> = Vec::new();
     let mut keyword_is_line = true;
     let mut previous: Option<Vec<f64>> = None;
+    let mut added = 0usize;
     let mut start = 0;
     let delimiters = body
         .char_indices()
@@ -183,9 +202,16 @@ fn rewrite_wkt(
                 if tuple.len() < 2 {
                     return None;
                 }
+                // The tuple itself is checked before anything is added
+                // towards it.
+                let converted = convert(tuple[0], tuple[1])?;
                 let in_line = open.last().copied().unwrap_or(false);
                 if let (true, Some(pieces), Some(previous)) = (in_line, pieces, &previous) {
                     let count = pieces(previous, &tuple);
+                    added = added.checked_add(count - 1)?;
+                    if added > MAX_ADDED_VERTICES {
+                        return None;
+                    }
                     for step in 1..count {
                         let fraction = step as f64 / count as f64;
                         let between: Vec<f64> = previous
@@ -202,7 +228,7 @@ fn rewrite_wkt(
                     }
                 }
                 let rest: Vec<String> = words[2..].iter().map(|word| (*word).to_owned()).collect();
-                write_tuple(&mut out, convert(tuple[0], tuple[1])?, &rest, decimals);
+                write_tuple(&mut out, converted, &rest, decimals);
                 previous = Some(tuple);
             }
         }
@@ -525,11 +551,44 @@ mod tests {
         );
         // Rings are split ring by ring, never across a ring boundary.
         assert_eq!(
-            to_lambert("POLYGON((0 0, 600 0, 0 0), (2000 2000, 2100 2000, 2000 2000))")
-                .matches(", ")
-                .count(),
-            // Ring one: 0 0, 300 0, 600 0, 300 0, 0 0; ring two unchanged.
-            4 + 1 + 2
+            to_lambert(
+                "POLYGON((650000 670000, 650600 670000, 650000 670000), \
+                 (652000 672000, 652100 672000, 652000 672000))"
+            ),
+            "POLYGON((650000 670000, 650300 670000, 650600 670000, 650300 670000, \
+             650000 670000), (652000 672000, 652100 672000, 652000 672000))"
+        );
+    }
+
+    /// Lambert 2008 coordinates far outside Belgium, and bodies that would
+    /// gain more than the vertex budget, are refused rather than built.
+    #[test]
+    fn refuses_what_would_build_a_huge_geometry() {
+        let lambert = Crs::Lambert2008;
+        assert_eq!(
+            convert_wkt_body("POLYGON((0 0, 9e9 0, 0 0))", lambert, Crs::Crs84, None),
+            None
+        );
+        assert_eq!(
+            convert_wkt_body("POINT(650000 900000)", lambert, Crs::Crs84, None),
+            None
+        );
+        // Belgium's corners, in range, but edges going back and forth
+        // across it until they would add more than the budget.
+        let edge = "440000 470000, 860000 840000";
+        let mut ring = vec![edge; 12];
+        ring.push("440000 470000");
+        let body = format!("LINESTRING({})", ring.join(", "));
+        assert_eq!(convert_wkt_body(&body, lambert, Crs::Crs84, None), None);
+        // A whole-world degree edge is refused the same way.
+        assert_eq!(
+            convert_wkt_body(
+                "POLYGON((-179 0, 179 0, -179 1, -179 0))",
+                Crs::Crs84,
+                lambert,
+                None
+            ),
+            None
         );
     }
 
