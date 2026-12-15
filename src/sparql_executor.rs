@@ -330,13 +330,14 @@ pub(crate) fn lambert_aware(
     } else {
         GeofKind::Degrees
     };
+    let converted = ConvertedArguments::default();
     move |args: &[oxrdf::Term]| {
         use crate::crs::Crs;
         let first_is_lambert = args.first().and_then(wkt_crs) == Some(Crs::Lambert2008);
         if first_is_lambert && kind == GeofKind::GeometryAnswer {
             let args = args
                 .iter()
-                .map(|arg| geometry_in(arg, Crs::Lambert2008))
+                .map(|arg| converted.get(arg, Crs::Lambert2008))
                 .collect::<Option<Vec<_>>>()?;
             return lambert_answer(function(&args)?);
         }
@@ -349,13 +350,18 @@ pub(crate) fn lambert_aware(
         // predicates that hinge on an exact shared boundary (`sfTouches`,
         // `sfEquals`, `ehMeet`, `rcc8ec`, `rcc8tpp`, `rcc8tppi`) can answer
         // differently than they would on the Lambert 2008 coordinates.
+        //
+        // A stored line or polygon is converted here with a vertex every
+        // 500 m, so for a stored edge much longer than that the engine can
+        // differ slightly from a SQL route whose degree columns were filled
+        // from the corners alone (about 10 cm at 2 km, 2.4 m at 10 km).
         let answer = if args
             .iter()
             .any(|arg| wkt_crs(arg) == Some(Crs::Lambert2008))
         {
             let args = args
                 .iter()
-                .map(|arg| geometry_in(arg, Crs::Crs84))
+                .map(|arg| converted.get(arg, Crs::Crs84))
                 .collect::<Option<Vec<_>>>()?;
             let answer = function(&args)?;
             if first_is_lambert && kind == GeofKind::AsGeoJson {
@@ -376,6 +382,51 @@ pub(crate) fn lambert_aware(
             );
         }
         Some(answer)
+    }
+}
+
+/// Converted geometry arguments of one function within one query, by
+/// literal text, datatype and target system.
+///
+/// The search value of a FILTER is the same literal on every row; a
+/// Belgium-sized box gains about 2,000 vertices on each conversion. The
+/// first [`ConvertedArguments::ENTRIES`] distinct literals are kept, which
+/// always includes a constant seen on the first row; stored values, each
+/// different, stop being kept once it is full.
+#[cfg(feature = "sparql-endpoint")]
+#[derive(Default)]
+struct ConvertedArguments {
+    kept: std::sync::Mutex<
+        std::collections::HashMap<(String, String, crate::crs::Crs), Option<oxrdf::Term>>,
+    >,
+}
+
+#[cfg(feature = "sparql-endpoint")]
+impl ConvertedArguments {
+    const ENTRIES: usize = 64;
+
+    /// [`geometry_in`], remembered for literals.
+    fn get(&self, term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Term> {
+        let oxrdf::Term::Literal(literal) = term else {
+            return geometry_in(term, target);
+        };
+        let key = (
+            literal.value().to_owned(),
+            literal.datatype().as_str().to_owned(),
+            target,
+        );
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(answer) = kept.get(&key) {
+            return answer.clone();
+        }
+        let answer = geometry_in(term, target);
+        if kept.len() < Self::ENTRIES {
+            kept.insert(key, answer.clone());
+        }
+        answer
     }
 }
 
