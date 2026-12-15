@@ -1129,13 +1129,15 @@ pub(crate) const WKT_LITERAL_IRI: &str = "http://www.opengis.net/ont/geosparql#w
 /// `wktLiteral` (this also catches `geoJSONLiteral`, representable in
 /// principle via `ST_GeomFromGeoJSON` but out of scope here — declining
 /// leaves the engine answering it correctly), or prefixed with an address
-/// other than CRS84 or Lambert 2008 (EPSG:3812).
+/// other than CRS84 or Lambert 2008 (EPSG:3812), the address compared
+/// exactly as `spargeo` compares it.
 ///
 /// A CRS84 body comes back trimmed and as written, never re-validated as
 /// parseable WKT — SQL, not this crate, validates the syntax. A Lambert 2008
-/// body is converted to CRS84 degrees (rounded to 7 decimals, about 1 cm),
-/// since the PostGIS index columns are in degrees; one whose coordinates
-/// cannot be read declines. The Python renderer consumes the body verbatim.
+/// body is converted to CRS84 degrees exactly as the engine converts it
+/// (full precision, long edges split first), since the PostGIS index columns
+/// are in degrees; one whose coordinates cannot be read declines. The
+/// Python renderer consumes the body verbatim.
 pub(crate) fn intersects_wkt_from_literal(literal: &spargebra::term::Literal) -> Option<String> {
     if literal.datatype().as_str() != WKT_LITERAL_IRI {
         return None;
@@ -6545,22 +6547,53 @@ classes:
                 wkt: box_wkt.to_owned()
             }],
         );
-        // A Lambert 2008 polygon reaches Python in CRS84 degrees, rounded to
-        // 7 decimals. Expected corners from pyproj 3.8.0 (EPSG:3812 to
-        // EPSG:4258).
-        assert_eq!(
-            path_conditions(
-                "SELECT ?s WHERE { ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+        // A Lambert 2008 polygon reaches Python in CRS84 degrees, in full
+        // precision like the engine's own conversion. Expected corners from
+        // pyproj 3.8.0 (EPSG:3812 to EPSG:4258); the 200 m edges get no
+        // added vertices.
+        let lifted = path_conditions(
+            "SELECT ?s WHERE { ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+             ?g asset360:asWKT ?w . \
+             FILTER(geof:sfIntersects(?w, \
+             \"<http://www.opengis.net/def/crs/EPSG/0/3812> POLYGON((648700 670600, \
+             648900 670600, 648900 670800, 648700 670800, 648700 670600))\"^^geo:wktLiteral)) }",
+        );
+        let [FilterCondition::Intersects { wkt }] = &lifted[..] else {
+            panic!("a Lambert 2008 polygon lifts: {lifted:?}")
+        };
+        let corners: Vec<f64> = wkt
+            .trim_start_matches("POLYGON((")
+            .trim_end_matches("))")
+            .split([',', ' '])
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().unwrap())
+            .collect();
+        let proj = [
+            4.350_298_749_755_182,
+            50.845_801_388_364_336,
+            4.353_138_585_273_978,
+            50.845_801_569_899_25,
+            4.353_138_352_834_392,
+            50.847_599_486_781_84,
+            4.350_298_408_698_969,
+            50.847_599_305_240_08,
+            4.350_298_749_755_182,
+            50.845_801_388_364_336,
+        ];
+        assert_eq!(corners.len(), proj.len(), "{wkt}");
+        for (got, want) in corners.iter().zip(proj) {
+            assert!((got - want).abs() < 1e-10, "{wkt}");
+        }
+        // Spaces inside the address brackets make spargeo read no geometry,
+        // so the scoper must not lift it either.
+        assert!(
+            path_conditions(&format!(
+                "SELECT ?s WHERE {{ ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
                  ?g asset360:asWKT ?w . \
                  FILTER(geof:sfIntersects(?w, \
-                 \"<http://www.opengis.net/def/crs/EPSG/0/3812> POLYGON((648700 670600, \
-                 648900 670600, 648900 670800, 648700 670800, 648700 670600))\"^^geo:wktLiteral)) }"
-            ),
-            vec![FilterCondition::Intersects {
-                wkt: "POLYGON((4.3502987 50.8458014, 4.3531386 50.8458016, \
-                      4.3531384 50.8475995, 4.3502984 50.8475993, 4.3502987 50.8458014))"
-                    .to_owned()
-            }],
+                 \"< http://www.opengis.net/def/crs/OGC/1.3/CRS84 > {box_wkt}\"^^geo:wktLiteral)) }}"
+            ))
+            .is_empty(),
         );
         // An xsd:string makes spargeo return unbound, so the engine answers
         // no rows. Lifting it would make SQL answer rows instead -- the

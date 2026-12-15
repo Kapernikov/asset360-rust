@@ -48,8 +48,10 @@ impl Crs {
         }
     }
 
+    /// The system an address names, compared exactly as `spargeo` compares
+    /// it: an address with spaces inside the brackets names nothing.
     fn from_uri(uri: &str) -> Option<Self> {
-        match uri.trim() {
+        match uri {
             CRS84_URI => Some(Crs::Crs84),
             LAMBERT_2008_URI => Some(Crs::Lambert2008),
             _ => None,
@@ -72,24 +74,61 @@ pub fn split_wkt_literal(value: &str) -> Option<(Crs, &str)> {
     }
 }
 
-/// The WKT body of a `wktLiteral` value in CRS84 degrees, rounded to
-/// [`DEGREE_DECIMALS`] when converted from Lambert 2008. A CRS84 body comes
-/// back as written. `None` for an unknown system or an unreadable Lambert
-/// 2008 body.
+/// The WKT body of a `wktLiteral` value in CRS84 degrees, in full precision.
+/// A CRS84 body comes back as written. `None` for an unknown system or an
+/// unreadable Lambert 2008 body.
 pub fn wkt_body_in_crs84(value: &str) -> Option<String> {
-    match split_wkt_literal(value)? {
-        (Crs::Crs84, body) => Some(body.to_owned()),
-        (Crs::Lambert2008, body) => map_wkt_coordinates(
+    let (crs, body) = split_wkt_literal(value)?;
+    convert_wkt_body(body, crs, Crs::Crs84, None)
+}
+
+/// The longest segment, in metres, a line or ring keeps when its WKT body is
+/// converted to another system. A straight edge in one system is curved in
+/// the other; converting only the vertices of a long edge would move its
+/// middle (about 1.6 km for an edge across Belgium in Lambert 2008), so
+/// longer edges get vertices added first. At 500 m the remaining gap is
+/// under a centimetre.
+pub const MAX_SEGMENT_METRES: f64 = 500.0;
+
+/// The most pieces one edge is split into, whatever its length.
+const MAX_PIECES: usize = 10_000;
+
+/// Metres per degree of latitude, near enough to size the pieces of an edge.
+const METRES_PER_DEGREE: f64 = 111_320.0;
+
+/// A WKT body written in `from`, converted to `to` and formatted with
+/// `decimals` (full precision for `None`). Lines and rings get extra
+/// vertices so that no segment is longer than [`MAX_SEGMENT_METRES`] before
+/// converting. The same system gives the body back as written.
+///
+/// `None` when the body cannot be read, or a CRS84 coordinate is out of
+/// range for the projection.
+pub fn convert_wkt_body(body: &str, from: Crs, to: Crs, decimals: Option<usize>) -> Option<String> {
+    let pieces = |metres: f64| ((metres / MAX_SEGMENT_METRES).ceil() as usize).clamp(1, MAX_PIECES);
+    match (from, to) {
+        (Crs::Crs84, Crs::Crs84) | (Crs::Lambert2008, Crs::Lambert2008) => Some(body.to_owned()),
+        (Crs::Lambert2008, Crs::Crs84) => rewrite_wkt(
             body,
-            |x, y| Some(lambert2008_to_lon_lat(x, y)),
-            Some(DEGREE_DECIMALS),
+            &mut |x, y| Some(lambert2008_to_lon_lat(x, y)),
+            decimals,
+            Some(&|a: &[f64], b: &[f64]| pieces((b[0] - a[0]).hypot(b[1] - a[1]))),
+        ),
+        (Crs::Crs84, Crs::Lambert2008) => rewrite_wkt(
+            body,
+            &mut |lon, lat| lon_lat_in_range(lon, lat).then(|| lon_lat_to_lambert2008(lon, lat)),
+            decimals,
+            Some(&|a: &[f64], b: &[f64]| {
+                let mean_latitude = ((a[1] + b[1]) / 2.0).to_radians();
+                let east = (b[0] - a[0]) * mean_latitude.cos();
+                pieces(east.hypot(b[1] - a[1]) * METRES_PER_DEGREE)
+            }),
         ),
     }
 }
 
 /// The WKT body with every coordinate tuple's first two numbers replaced by
 /// `convert(first, second)`, formatted with `decimals` (trailing zeros
-/// dropped) or, with `None`, in full precision.
+/// dropped) or, with `None`, in full precision. No vertices are added.
 ///
 /// `None` when the body is not a sequence of keywords and numeric tuples, a
 /// tuple has fewer than two numbers, or `convert` refuses a tuple.
@@ -98,58 +137,103 @@ pub fn map_wkt_coordinates(
     mut convert: impl FnMut(f64, f64) -> Option<(f64, f64)>,
     decimals: Option<usize>,
 ) -> Option<String> {
+    rewrite_wkt(body, &mut convert, decimals, None)
+}
+
+/// How many pieces the segment between two tuples is split into.
+type Pieces<'a> = &'a dyn Fn(&[f64], &[f64]) -> usize;
+
+/// [`map_wkt_coordinates`], with each segment of a line or ring split into
+/// `pieces(previous, next)` equal parts before converting. Point lists
+/// (`POINT`, `MULTIPOINT`) are never split. Interpolated tuples interpolate
+/// every ordinate, Z and M included.
+fn rewrite_wkt(
+    body: &str,
+    convert: &mut dyn FnMut(f64, f64) -> Option<(f64, f64)>,
+    decimals: Option<usize>,
+    pieces: Option<Pieces<'_>>,
+) -> Option<String> {
     let mut out = String::with_capacity(body.len());
-    let mut segment_start = 0;
-    for (index, delimiter) in body.char_indices() {
-        if !matches!(delimiter, '(' | ')' | ',') {
-            continue;
+    // Per open bracket: whether its tuples form a line or ring.
+    let mut open: Vec<bool> = Vec::new();
+    let mut keyword_is_line = true;
+    let mut previous: Option<Vec<f64>> = None;
+    let mut start = 0;
+    let delimiters = body
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '(' | ')' | ','))
+        .chain(std::iter::once((body.len(), '\0')));
+    for (index, delimiter) in delimiters {
+        let segment = body[start..index].trim();
+        start = index + delimiter.len_utf8();
+        match segment.chars().next() {
+            None => {}
+            Some(first) if first.is_ascii_alphabetic() => {
+                let name = segment.split_whitespace().next().unwrap_or_default();
+                keyword_is_line =
+                    !name.eq_ignore_ascii_case("POINT") && !name.eq_ignore_ascii_case("MULTIPOINT");
+                out.push_str(segment);
+            }
+            Some(_) => {
+                let words: Vec<&str> = segment.split_whitespace().collect();
+                let tuple = words
+                    .iter()
+                    .map(|word| word.parse::<f64>().ok())
+                    .collect::<Option<Vec<f64>>>()?;
+                if tuple.len() < 2 {
+                    return None;
+                }
+                let in_line = open.last().copied().unwrap_or(false);
+                if let (true, Some(pieces), Some(previous)) = (in_line, pieces, &previous) {
+                    let count = pieces(previous, &tuple);
+                    for step in 1..count {
+                        let fraction = step as f64 / count as f64;
+                        let between: Vec<f64> = previous
+                            .iter()
+                            .zip(&tuple)
+                            .map(|(a, b)| a + (b - a) * fraction)
+                            .collect();
+                        let rest: Vec<String> = between[2..]
+                            .iter()
+                            .map(|value| format_number(*value, None))
+                            .collect();
+                        write_tuple(&mut out, convert(between[0], between[1])?, &rest, decimals);
+                        out.push_str(", ");
+                    }
+                }
+                let rest: Vec<String> = words[2..].iter().map(|word| (*word).to_owned()).collect();
+                write_tuple(&mut out, convert(tuple[0], tuple[1])?, &rest, decimals);
+                previous = Some(tuple);
+            }
         }
-        write_segment(
-            &body[segment_start..index],
-            &mut convert,
-            decimals,
-            &mut out,
-        )?;
-        if delimiter == ',' {
-            out.push_str(", ");
-        } else {
-            out.push(delimiter);
+        match delimiter {
+            '(' => {
+                open.push(keyword_is_line);
+                previous = None;
+                out.push('(');
+            }
+            ')' => {
+                open.pop();
+                previous = None;
+                out.push(')');
+            }
+            ',' => out.push_str(", "),
+            _ => {}
         }
-        segment_start = index + 1;
     }
-    write_segment(&body[segment_start..], &mut convert, decimals, &mut out)?;
     Some(out)
 }
 
-/// One stretch of WKT between delimiters: empty, a keyword (`POLYGON`,
-/// `POINT Z`, `EMPTY`) kept as written, or a coordinate tuple converted.
-fn write_segment(
-    segment: &str,
-    convert: &mut impl FnMut(f64, f64) -> Option<(f64, f64)>,
-    decimals: Option<usize>,
-    out: &mut String,
-) -> Option<()> {
-    let segment = segment.trim();
-    let Some(first) = segment.chars().next() else {
-        return Some(());
-    };
-    if first.is_ascii_alphabetic() {
-        out.push_str(segment);
-        return Some(());
-    }
-    let mut numbers = segment.split_whitespace();
-    let a: f64 = numbers.next()?.parse().ok()?;
-    let b: f64 = numbers.next()?.parse().ok()?;
-    let (a, b) = convert(a, b)?;
+/// One converted tuple: its two converted numbers, then any further
+/// ordinates as given.
+fn write_tuple(out: &mut String, (a, b): (f64, f64), rest: &[String], decimals: Option<usize>) {
     out.push_str(&format_number(a, decimals));
     out.push(' ');
     out.push_str(&format_number(b, decimals));
-    for rest in numbers {
-        rest.parse::<f64>().ok()?;
+    for ordinate in rest {
         out.push(' ');
-        out.push_str(rest);
+        out.push_str(ordinate);
     }
-    Some(())
 }
 
 /// `value` rounded to `decimals`, without trailing zeros; full precision for
@@ -272,14 +356,16 @@ impl Lambert2008 {
     }
 }
 
+static LAMBERT_2008: std::sync::LazyLock<Lambert2008> = std::sync::LazyLock::new(Lambert2008::new);
+
 /// Lambert 2008 X, Y (metres) of a longitude, latitude (degrees). Not rounded.
 pub fn lon_lat_to_lambert2008(longitude: f64, latitude: f64) -> (f64, f64) {
-    Lambert2008::new().forward(longitude, latitude)
+    LAMBERT_2008.forward(longitude, latitude)
 }
 
 /// Longitude, latitude (degrees) of a Lambert 2008 X, Y (metres). Not rounded.
 pub fn lambert2008_to_lon_lat(x: f64, y: f64) -> (f64, f64) {
-    Lambert2008::new().inverse(x, y)
+    LAMBERT_2008.inverse(x, y)
 }
 
 #[cfg(test)]
@@ -360,6 +446,12 @@ mod tests {
             split_wkt_literal("<http://www.opengis.net/def/crs/EPSG/0/3812 POINT(1 2)"),
             None
         );
+        // `spargeo` compares the address exactly, so spaces inside the
+        // brackets name no system here either.
+        assert_eq!(
+            split_wkt_literal("< http://www.opengis.net/def/crs/OGC/1.3/CRS84 > POINT(4 50)"),
+            None
+        );
     }
 
     #[test]
@@ -388,19 +480,56 @@ mod tests {
         assert_eq!(map_wkt_coordinates("POINT(1 x)", swap, None), None);
     }
 
+    /// The numbers of a WKT body, in order.
+    fn numbers(body: &str) -> Vec<f64> {
+        body.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn lambert_body_reads_as_rounded_degrees() {
-        assert_eq!(
-            wkt_body_in_crs84(
-                "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)"
-            )
-            .as_deref(),
-            // pyproj: 4.368752611705384, 50.840412437913685
-            Some("POINT(4.3687526 50.8404124)")
-        );
+    fn lambert_body_reads_as_degrees() {
+        let body = wkt_body_in_crs84(
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)",
+        )
+        .unwrap();
+        // pyproj: 4.368752611705384, 50.840412437913685
+        let [lon, lat] = numbers(&body)[..] else {
+            panic!("{body}")
+        };
+        assert!((lon - 4.368_752_611_705_384).abs() < MM_DEGREES, "{body}");
+        assert!((lat - 50.840_412_437_913_685).abs() < MM_DEGREES, "{body}");
         assert_eq!(
             wkt_body_in_crs84("POINT(4.123456789 50.1)").as_deref(),
             Some("POINT(4.123456789 50.1)")
+        );
+    }
+
+    /// A 1.2 km edge becomes three pieces of 400 m; a point list never gets
+    /// extra points.
+    #[test]
+    fn long_edges_get_vertices_before_converting() {
+        let same = Crs::Lambert2008;
+        let to_lambert = |body: &str| {
+            let degrees = convert_wkt_body(body, same, Crs::Crs84, None).unwrap();
+            convert_wkt_body(&degrees, Crs::Crs84, same, Some(2)).unwrap()
+        };
+        assert_eq!(
+            to_lambert("LINESTRING(650000 670000, 651200 670000)"),
+            "LINESTRING(650000 670000, 650400 670000, 650800 670000, 651200 670000)"
+        );
+        assert_eq!(
+            to_lambert("MULTIPOINT(650000 670000, 651200 670000)"),
+            "MULTIPOINT(650000 670000, 651200 670000)"
+        );
+        // Rings are split ring by ring, never across a ring boundary.
+        assert_eq!(
+            to_lambert("POLYGON((0 0, 600 0, 0 0), (2000 2000, 2100 2000, 2000 2000))")
+                .matches(", ")
+                .count(),
+            // Ring one: 0 0, 300 0, 600 0, 300 0, 0 0; ring two unchanged.
+            4 + 1 + 2
         );
     }
 

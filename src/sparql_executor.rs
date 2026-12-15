@@ -296,9 +296,9 @@ enum GeofKind {
     GetSrid,
     /// Answers with a geometry, in the system of the first argument.
     GeometryAnswer,
-    /// Everything else: predicates, measures, `asGeoJSON`. Computed on
-    /// degrees, since the measures are geodesic and GeoJSON is degrees
-    /// by RFC 7946.
+    /// `geof:asGeoJSON`: degrees, by RFC 7946.
+    AsGeoJson,
+    /// Everything else: predicates and measures, computed on degrees.
     Degrees,
 }
 
@@ -323,6 +323,8 @@ pub(crate) fn lambert_aware(
     let local = name.strip_prefix(GEOF).unwrap_or(name);
     let kind = if local == "getSRID" {
         GeofKind::GetSrid
+    } else if local == "asGeoJSON" {
+        GeofKind::AsGeoJson
     } else if GEOMETRY_ANSWERS.contains(&local) {
         GeofKind::GeometryAnswer
     } else {
@@ -338,6 +340,15 @@ pub(crate) fn lambert_aware(
                 .collect::<Option<Vec<_>>>()?;
             return lambert_answer(function(&args)?);
         }
+        // Every other function runs on degrees, even when all its
+        // arguments are Lambert 2008. The measures are geodesic and need
+        // degrees. The predicates could run on metres, but `sfIntersects`
+        // must answer what the SQL route answers, and that route compares
+        // degrees. The cost: a converted edge bends by up to a centimetre
+        // between its added vertices (`crs::MAX_SEGMENT_METRES`), so
+        // predicates that hinge on an exact shared boundary (`sfTouches`,
+        // `sfEquals`, `ehMeet`, `rcc8ec`, `rcc8tpp`, `rcc8tppi`) can answer
+        // differently than they would on the Lambert 2008 coordinates.
         let answer = if args
             .iter()
             .any(|arg| wkt_crs(arg) == Some(Crs::Lambert2008))
@@ -346,7 +357,12 @@ pub(crate) fn lambert_aware(
                 .iter()
                 .map(|arg| geometry_in(arg, Crs::Crs84))
                 .collect::<Option<Vec<_>>>()?;
-            function(&args)?
+            let answer = function(&args)?;
+            if first_is_lambert && kind == GeofKind::AsGeoJson {
+                round_geojson_answer(answer)?
+            } else {
+                answer
+            }
         } else {
             function(args)?
         };
@@ -382,9 +398,7 @@ fn wkt_crs(term: &oxrdf::Term) -> Option<crate::crs::Crs> {
 /// `None` when coordinates cannot be read or converted.
 #[cfg(feature = "sparql-endpoint")]
 fn geometry_in(term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Term> {
-    use crate::crs::{
-        Crs, lambert2008_to_lon_lat, lon_lat_in_range, lon_lat_to_lambert2008, map_wkt_coordinates,
-    };
+    use crate::crs::{Crs, convert_wkt_body, lon_lat_in_range, lon_lat_to_lambert2008};
     let oxrdf::Term::Literal(literal) = term else {
         return Some(term.clone());
     };
@@ -407,15 +421,29 @@ fn geometry_in(term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Ter
     let Some((crs, body)) = crate::crs::split_wkt_literal(literal.value()) else {
         return Some(term.clone());
     };
-    let body = match (crs, target) {
-        (Crs::Crs84, Crs::Crs84) => return Some(term.clone()),
-        (Crs::Lambert2008, Crs::Lambert2008) => body.to_owned(),
-        (Crs::Lambert2008, Crs::Crs84) => {
-            map_wkt_coordinates(body, |x, y| Some(lambert2008_to_lon_lat(x, y)), None)?
-        }
-        (Crs::Crs84, Crs::Lambert2008) => map_wkt_coordinates(body, to_lambert, None)?,
-    };
+    if crs == Crs::Crs84 && target == Crs::Crs84 {
+        return Some(term.clone());
+    }
+    let body = convert_wkt_body(body, crs, target, None)?;
     Some(oxrdf::Literal::new_typed_literal(body, datatype.into_owned()).into())
+}
+
+/// A `geoJSONLiteral` answer with its positions rounded to 7 decimals
+/// (about 1 cm), so degrees converted from Lambert 2008 carry no
+/// conversion noise.
+#[cfg(feature = "sparql-endpoint")]
+fn round_geojson_answer(answer: oxrdf::Term) -> Option<oxrdf::Term> {
+    use crate::crs::{DEGREE_DECIMALS, round_to};
+    let oxrdf::Term::Literal(literal) = &answer else {
+        return Some(answer);
+    };
+    if literal.datatype().as_str() != GEO_JSON_LITERAL_IRI {
+        return Some(answer);
+    }
+    let value = map_geojson_positions(literal.value(), |a, b| {
+        Some((round_to(a, DEGREE_DECIMALS), round_to(b, DEGREE_DECIMALS)))
+    })?;
+    Some(oxrdf::Literal::new_typed_literal(value, literal.datatype().into_owned()).into())
 }
 
 /// A `spargeo` geometry answer computed on Lambert 2008 coordinates,
@@ -3130,16 +3158,15 @@ classes:
     }
 
     /// Stored Lambert 2008 data meets a CRS84 polygon: true around the
-    /// point, false beside it.
+    /// point, false beside it. A large Lambert 2008 box keeps its long
+    /// northern edge straight in Lambert 2008: a point 10 m inside it stays
+    /// inside, where converting only the corners would bend the edge about
+    /// 1.5 km south.
     #[test]
     fn sf_intersects_reads_lambert_2008() {
         let sv = schema();
-        let point = zone(
-            &sv,
-            "https://data.infrabel.be/asset360/zone/p",
-            LAMBERT_POINT,
-        );
-        let intersects = |polygon: &str| {
+        let intersects = |point: &str, polygon: &str| {
+            let point = zone(&sv, "https://data.infrabel.be/asset360/zone/p", point);
             answers(
                 &sv,
                 &[&point],
@@ -3154,10 +3181,23 @@ classes:
                 == 1
         };
         assert!(intersects(
+            LAMBERT_POINT,
             "POLYGON((4.35 50.845, 4.355 50.845, 4.355 50.85, 4.35 50.85, 4.35 50.845))"
         ));
         assert!(!intersects(
+            LAMBERT_POINT,
             "POLYGON((4.36 50.845, 4.365 50.845, 4.365 50.85, 4.36 50.85, 4.36 50.845))"
+        ));
+
+        let large_box = "<http://www.opengis.net/def/crs/EPSG/0/3812> POLYGON((520000 520000, \
+                         780000 520000, 780000 740000, 520000 740000, 520000 520000))";
+        assert!(intersects(
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 739990)",
+            large_box
+        ));
+        assert!(!intersects(
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 740010)",
+            large_box
         ));
     }
 
@@ -3199,14 +3239,10 @@ classes:
             "http://www.opengis.net/def/crs/EPSG/0/3812"
         );
 
+        // Degrees, rounded to 7 decimals.
         let geojson: serde_json::Value =
             serde_json::from_str(&answer(&point, "asGeoJSON")).unwrap();
-        let longitude = geojson["coordinates"][0].as_f64().unwrap();
-        let latitude = geojson["coordinates"][1].as_f64().unwrap();
-        assert!(
-            (longitude - 4.3517).abs() < 1e-8 && (latitude - 50.8467).abs() < 1e-8,
-            "asGeoJSON answers degrees: {geojson}"
-        );
+        assert_eq!(geojson["coordinates"], serde_json::json!([4.3517, 50.8467]));
     }
 }
 
