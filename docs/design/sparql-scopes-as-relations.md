@@ -753,7 +753,9 @@ follow without moving `spargebra` too. Applying the PR's optimizer
 hunk to `sparopt 0.3.7` under `[patch.crates-io]`: the same 1 167
 assets answer in **13.5 ms**, 5 000 in 64 ms, the plan is a hash
 `LeftJoin(keys = ?a)` with the body evaluated once, and this crate's
-suite is green (515 + 5 tests). Related upstream threads:
+suite is green (515 + 5 tests). *Since then: 0.5.13 (2026-10-22) carries
+the fix on the 0.5.x line and this crate is on 0.5.14, so no patch is
+needed.* Related upstream threads:
 [#1883](https://github.com/oxigraph/oxigraph/issues/1883) (the same
 rescan under `GROUP BY`, answered "fixed in main with #1733"),
 [#1951](https://github.com/oxigraph/oxigraph/issues/1951) and open PR
