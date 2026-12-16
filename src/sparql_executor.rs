@@ -350,11 +350,6 @@ pub(crate) fn lambert_aware(
         // predicates that hinge on an exact shared boundary (`sfTouches`,
         // `sfEquals`, `ehMeet`, `rcc8ec`, `rcc8tpp`, `rcc8tppi`) can answer
         // differently than they would on the Lambert 2008 coordinates.
-        //
-        // A stored line or polygon is converted here with a vertex every
-        // 500 m, so for a stored edge much longer than that the engine can
-        // differ slightly from a SQL route whose degree columns were filled
-        // from the corners alone (about 10 cm at 2 km, 2.4 m at 10 km).
         let answer = if args
             .iter()
             .any(|arg| wkt_crs(arg) == Some(Crs::Lambert2008))
