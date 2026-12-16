@@ -443,7 +443,8 @@ fn wkt_crs(term: &oxrdf::Term) -> Option<crate::crs::Crs> {
 /// A geometry argument with its coordinates in `target`, as a literal
 /// `spargeo` reads: a bare WKT body (no address) or GeoJSON. Terms that are
 /// not geometry literals, and WKT under an unknown address, pass unchanged.
-/// `None` when coordinates cannot be read or converted.
+/// `None` when coordinates cannot be read or converted. GeoJSON converted to
+/// Lambert 2008 gains no vertices on long edges, and its `bbox` stays in degrees.
 #[cfg(feature = "sparql-endpoint")]
 fn geometry_in(term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Term> {
     use crate::crs::{Crs, convert_wkt_body, lon_lat_in_range, lon_lat_to_lambert2008};
