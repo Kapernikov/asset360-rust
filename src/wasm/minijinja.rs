@@ -282,7 +282,8 @@ fn create_js_callback(func: Function) -> impl Fn(&[Value]) -> Result<Value, Erro
 /// Reads a GeoSPARQL literal in Lambert 2008
 /// (`<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(x y)`) or in CRS84
 /// (`<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(lon lat)`, or
-/// `POINT(lon lat)` without address). EWKT (`SRID=…;POINT(…)`) is an error.
+/// `POINT(lon lat)` without address). EWKT (`SRID=…;POINT(…)`) is an error,
+/// and so is a Lambert 2008 point outside [`crate::crs::lambert_in_range`].
 /// The pair the point is written in comes back as written; the converted
 /// pair is rounded to 7 decimals for degrees and 2 for metres (about 1 cm).
 /// A pole has no `x` and `y`: the projection is undefined there.
@@ -346,7 +347,7 @@ fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
     let second: f64 = parts.next()?.parse().ok()?;
     let in_range = match crs {
         Crs::Crs84 => (-180.0..=180.0).contains(&first) && (-90.0..=90.0).contains(&second),
-        Crs::Lambert2008 => first.is_finite() && second.is_finite(),
+        Crs::Lambert2008 => crate::crs::lambert_in_range(first, second),
     };
     if parts.next().is_some() || !in_range {
         return None;
@@ -460,6 +461,7 @@ mod tests {
             "SRID=31370;POINT(150000 170000)",
             "SRID=3812;POINT(650000 670000)",
             "<http://www.opengis.net/def/crs/EPSG/0/31370> POINT(150000 170000)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 900000)",
             "POINT(150000 170000)",
             "POINT(4.35)",
             "POINT(4.35 50.85 12)",
