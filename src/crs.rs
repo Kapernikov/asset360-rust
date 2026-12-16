@@ -1,22 +1,47 @@
 //! Coordinate reference systems of GeoSPARQL WKT literals.
 //!
-//! A GeoSPARQL `wktLiteral` may name its coordinate system in front of the
-//! shape, `<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)`;
-//! without that address it is CRS84 (longitude, latitude in degrees). Two
-//! systems are known here:
+//! A `wktLiteral` may name its system in front of the shape,
+//! `<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)`;
+//! without one it is CRS84 (longitude, latitude in degrees). This module reads
+//! two systems, converts between them, and rewrites WKT text:
 //!
 //! - CRS84, longitude then latitude in degrees;
 //! - Belgian Lambert 2008 (EPSG:3812), X (easting) then Y (northing) in metres.
 //!
-//! Lambert 2008 sits on ETRS89. ETRS89 and WGS84 degrees are treated as
-//! identical, as PROJ itself does by default ("ETRS89 to WGS 84 (1)" is a null
-//! transformation). The conversion is the closed-form Lambert Conformal Conic
-//! (2SP) of EPSG Guidance Note 7-2 on the GRS80 ellipsoid: no projection
-//! library and no grid, so it compiles to WebAssembly.
-//!
 //! WKT bodies are rewritten at text level: every coordinate tuple between
-//! `(`, `,` and `)` has its first two numbers converted and any further
-//! ordinates (Z, M) kept as written.
+//! `(`, `,` and `)` has its first two numbers converted, Z and M are kept as
+//! written, and long edges get a vertex every 500 m.
+//!
+//! Why our own code: Lambert 2008 is one fixed projection, the closed-form
+//! Lambert Conformal Conic (2SP) of EPSG Guidance Note 7-2 on GRS80, unchanged
+//! since 2008 (EPSG conversion 3811). The formula is about 75 lines, matches
+//! PROJ well within a millimetre (see the tests), needs no grid and builds for
+//! WebAssembly at no cost. Most of this module is glue to spargeo, the scoper
+//! and MiniJinja.
+//!
+//! Alternatives considered (December 2026):
+//! - proj (C PROJ bindings): no wasm32 build, so the browser would still need this.
+//! - proj4rs: replaces only the formula; about 170 KB of WebAssembly, and it
+//!   always exports its own JavaScript API into our npm package (its issue 66).
+//! - proj-core: about 1.5 MB of WebAssembly. geodesy: own operator syntax, no gain.
+//! - wkt, geo, geozero: geo types drop Z and M, geo has no vertex cap, and wkt
+//!   writes WKT differently from DuckDB ingestion; geozero's adapter is as long.
+//! - spargeo (oxigraph): reads CRS84 only, no reprojection; this module is what
+//!   lets it read Lambert 2008.
+//!
+//! None of them carries datum data for this pair: all apply the same zero shift.
+//!
+//! Datum assumption: EPSG:3812 sits on ETRS89 (BEREF2002, aligned to ETRF2000).
+//! Degrees are read as ETRS89 and projected without a datum shift, as PROJ
+//! (EPSG 11067, "ETRS89-BEL \[BEREF2002\] to WGS 84 (1)", a zero shift rated
+//! 1 m), PostGIS, proj4js and the frontend do. A current WGS 84 or GNSS
+//! position lies about 0.93 m north-east of its ETRS89 position in 2026,
+//! growing about 2.4 cm a year; the exact shift (EPSG 11065) needs the
+//! measurement epoch, which our degree inputs never carry.
+//!
+//! Revisit when a source delivers dated, survey-grade degrees, when a second
+//! projected system is needed, when oxigraph ships CRS support (its issue 1560),
+//! or when proj4rs stops exporting its JavaScript API.
 
 #[cfg(feature = "python-bindings")]
 pub(crate) mod python;
