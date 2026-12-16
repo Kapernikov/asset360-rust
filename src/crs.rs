@@ -303,7 +303,8 @@ const METRES_PER_DEGREE: f64 = 111_320.0;
 /// A WKT body written in `from`, converted to `to` and formatted with
 /// `decimals` (full precision for `None`). Lines and rings get extra
 /// vertices so that no segment is longer than [`MAX_SEGMENT_METRES`] before
-/// converting. The same system gives the body back as written.
+/// converting. The same system gives the body back as written, a Lambert
+/// 2008 one after the range check.
 ///
 /// An error when the body cannot be read, a coordinate is out of range (a
 /// Lambert 2008 one outside [`lambert_in_range`], a CRS84 one outside
@@ -318,7 +319,20 @@ pub fn convert_wkt_body(
     // Saturates for an absurd length; the vertex budget then refuses it.
     let pieces = |metres: f64| ((metres / MAX_SEGMENT_METRES).ceil() as usize).max(1);
     match (from, to) {
-        (Crs::Crs84, Crs::Crs84) | (Crs::Lambert2008, Crs::Lambert2008) => Ok(body.to_owned()),
+        (Crs::Crs84, Crs::Crs84) => Ok(body.to_owned()),
+        (Crs::Lambert2008, Crs::Lambert2008) => rewrite_wkt(
+            body,
+            &mut |x, y| {
+                if lambert_in_range(x, y) {
+                    Ok((x, y))
+                } else {
+                    Err(CrsError::LambertOutOfRange { x, y })
+                }
+            },
+            None,
+            None,
+        )
+        .map(|_| body.to_owned()),
         (Crs::Lambert2008, Crs::Crs84) => rewrite_wkt(
             body,
             &mut |x, y| {
@@ -963,6 +977,13 @@ mod tests {
         );
         assert_eq!(
             convert_wkt_body("POINT(650000 900000)", lambert, Crs::Crs84, None),
+            Err(CrsError::LambertOutOfRange {
+                x: 650_000.0,
+                y: 900_000.0
+            })
+        );
+        assert_eq!(
+            convert_wkt_body("POINT(650000 900000)", lambert, lambert, None),
             Err(CrsError::LambertOutOfRange {
                 x: 650_000.0,
                 y: 900_000.0
