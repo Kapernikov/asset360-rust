@@ -76,3 +76,10 @@ communication: assertive and informal. be a good sparring partner. disagree with
   the function return unbound and the filter silently false. `spargeo` reads
   only CRS84; `sparql_executor::lambert_aware` wraps every function so it
   also reads Lambert 2008 (EPSG:3812), converting through `src/crs.rs`.
+- `src/crs/python.rs` exposes the same `crs` code to Python, so the
+  consolidator backend reads and writes stored WKT literals exactly as the
+  engine does: `split_wkt_literal`, `stored_wkt_in_crs84`,
+  `format_wkt_literal`, `format_coordinate`, the address and decimals
+  constants, and `CrsError` (a `ValueError`) with one subclass per reason.
+  Its test runs the Python surface in an embedded interpreter under
+  `cargo test`.

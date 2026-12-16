@@ -18,6 +18,7 @@ __all__ = [
     "AnonymousTypeExpression",
     "ArrayExpression",
     "Asset360ChangeMeta",
+    "CRS84_URI",
     "ChangeStage",
     "ClassDefinition",
     "ClassExpression",
@@ -28,8 +29,11 @@ __all__ = [
     "ConflictingDirectTypesError",
     "ConstantColumn",
     "ConstraintSet",
+    "CrsError",
+    "DEGREE_DECIMALS",
     "DatasetSpec",
     "Definition",
+    "DegreesOutOfRange",
     "Delta",
     "DimensionExpression",
     "Element",
@@ -50,8 +54,14 @@ __all__ = [
     "ImportExpression",
     "JoinColumn",
     "JoinEdge",
+    "LAMBERT_2008_URI",
+    "LAMBERT_DECIMALS",
+    "LambertOutOfRange",
     "LinkMLInstance",
     "LocalName",
+    "MAX_ADDED_VERTICES",
+    "MAX_SEGMENT_METRES",
+    "MalformedWkt",
     "MatchQuery",
     "PatchResult",
     "PatchTrace",
@@ -83,6 +93,7 @@ __all__ = [
     "Star",
     "StructuredAlias",
     "SubsetDefinition",
+    "TooManyAddedVertices",
     "TypeConflictError",
     "TypeDefinition",
     "TypeExpression",
@@ -92,6 +103,7 @@ __all__ = [
     "UNSCOPED_REWRITE_NAMED",
     "UniqueKey",
     "UnitOfMeasure",
+    "UnknownCoordinateSystem",
     "ValidationResult",
     "apply_deltas",
     "blame_map_to_path_stage_map",
@@ -104,6 +116,8 @@ __all__ = [
     "export_trig",
     "export_turtle",
     "format_blame_map",
+    "format_coordinate",
+    "format_wkt_literal",
     "get_all_classes_by_type_designator_and_schema",
     "get_blame_info",
     "get_foreign_references",
@@ -128,9 +142,17 @@ __all__ = [
     "sparql_schema_graph_ntriples",
     "sparql_schema_graph_skipped",
     "sparql_scope",
+    "split_wkt_literal",
+    "stored_wkt_in_crs84",
     "sum_as_string",
 ]
 
+CRS84_URI: builtins.str
+DEGREE_DECIMALS: builtins.int
+LAMBERT_2008_URI: builtins.str
+LAMBERT_DECIMALS: builtins.int
+MAX_ADDED_VERTICES: builtins.int
+MAX_SEGMENT_METRES: builtins.float
 UNSCOPED_REWRITE_NAMED: builtins.str
 class AltDescription:
     @property
@@ -1809,6 +1831,12 @@ class ConstraintSet:
         """
     def __repr__(self) -> builtins.str: ...
 
+class CrsError(builtins.ValueError):
+    r"""
+    A GeoSPARQL WKT value that cannot be read, converted or written.
+    """
+    ...
+
 @typing.final
 class DatasetSpec:
     r"""
@@ -2059,6 +2087,12 @@ class Definition:
     @keywords.setter
     def keywords(self, value: typing.Optional[typing.Sequence[builtins.str]]) -> None: ...
     def __new__(cls, name: builtins.str, is_a: typing.Optional[builtins.str] = None, abstract_: typing.Optional[builtins.bool] = None, mixin: typing.Optional[builtins.bool] = None, mixins: typing.Optional[typing.Sequence[builtins.str]] = None, apply_to: typing.Optional[typing.Sequence[builtins.str]] = None, values_from: typing.Optional[typing.Sequence[builtins.str]] = None, string_serialization: typing.Optional[builtins.str] = None, id_prefixes: typing.Optional[typing.Sequence[builtins.str]] = None, id_prefixes_are_closed: typing.Optional[builtins.bool] = None, definition_uri: typing.Optional[builtins.str] = None, local_names: typing.Optional[builtins.dict[builtins.str, LocalName]] = None, conforms_to: typing.Optional[builtins.str] = None, implements: typing.Optional[typing.Sequence[builtins.str]] = None, instantiates: typing.Optional[typing.Sequence[builtins.str]] = None, extensions: typing.Optional[builtins.dict[builtins.str, Annotation  |  Extension]] = None, annotations: typing.Optional[builtins.dict[builtins.str, Annotation]] = None, description: typing.Optional[builtins.str] = None, alt_descriptions: typing.Optional[builtins.dict[builtins.str, AltDescription]] = None, title: typing.Optional[builtins.str] = None, deprecated: typing.Optional[builtins.str] = None, todos: typing.Optional[typing.Sequence[builtins.str]] = None, notes: typing.Optional[typing.Sequence[builtins.str]] = None, comments: typing.Optional[typing.Sequence[builtins.str]] = None, examples: typing.Optional[builtins.list[Example]] = None, in_subset: typing.Optional[typing.Sequence[builtins.str]] = None, from_schema: typing.Optional[builtins.str] = None, imported_from: typing.Optional[builtins.str] = None, source: typing.Optional[builtins.str] = None, in_language: typing.Optional[builtins.str] = None, see_also: typing.Optional[typing.Sequence[builtins.str]] = None, deprecated_element_has_exact_replacement: typing.Optional[builtins.str] = None, deprecated_element_has_possible_replacement: typing.Optional[builtins.str] = None, aliases: typing.Optional[typing.Sequence[builtins.str]] = None, structured_aliases: typing.Optional[builtins.list[StructuredAlias]] = None, mappings: typing.Optional[typing.Sequence[builtins.str]] = None, exact_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, close_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, related_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, narrow_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, broad_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, created_by: typing.Optional[builtins.str] = None, contributors: typing.Optional[typing.Sequence[builtins.str]] = None, created_on: typing.Optional[datetime.datetime] = None, last_updated_on: typing.Optional[datetime.datetime] = None, modified_by: typing.Optional[builtins.str] = None, status: typing.Optional[builtins.str] = None, rank: typing.Optional[builtins.int] = None, categories: typing.Optional[typing.Sequence[builtins.str]] = None, keywords: typing.Optional[typing.Sequence[builtins.str]] = None) -> Definition: ...
+
+class DegreesOutOfRange(CrsError):
+    r"""
+    A longitude, latitude pair is out of range.
+    """
+    ...
 
 @typing.final
 class Delta:
@@ -3495,6 +3529,12 @@ class JoinEdge:
         """
     def __repr__(self) -> builtins.str: ...
 
+class LambertOutOfRange(CrsError):
+    r"""
+    A Lambert 2008 coordinate lies outside Belgium: X 440000..860000, Y 470000..840000 metres.
+    """
+    ...
+
 @typing.final
 class LinkMLInstance:
     @property
@@ -3592,6 +3632,12 @@ class LocalName:
     @local_name_value.setter
     def local_name_value(self, value: builtins.str) -> None: ...
     def __new__(cls, local_name_source: builtins.str, local_name_value: builtins.str) -> LocalName: ...
+
+class MalformedWkt(CrsError):
+    r"""
+    The body is not a WKT geometry: no geometry keyword in front, or a coordinate tuple that is not two or more numbers.
+    """
+    ...
 
 class MatchQuery:
     @property
@@ -6753,6 +6799,12 @@ class SubsetDefinition:
     def keywords(self, value: typing.Optional[typing.Sequence[builtins.str]]) -> None: ...
     def __new__(cls, name: builtins.str, id_prefixes: typing.Optional[typing.Sequence[builtins.str]] = None, id_prefixes_are_closed: typing.Optional[builtins.bool] = None, definition_uri: typing.Optional[builtins.str] = None, local_names: typing.Optional[builtins.dict[builtins.str, LocalName]] = None, conforms_to: typing.Optional[builtins.str] = None, implements: typing.Optional[typing.Sequence[builtins.str]] = None, instantiates: typing.Optional[typing.Sequence[builtins.str]] = None, extensions: typing.Optional[builtins.dict[builtins.str, Annotation  |  Extension]] = None, annotations: typing.Optional[builtins.dict[builtins.str, Annotation]] = None, description: typing.Optional[builtins.str] = None, alt_descriptions: typing.Optional[builtins.dict[builtins.str, AltDescription]] = None, title: typing.Optional[builtins.str] = None, deprecated: typing.Optional[builtins.str] = None, todos: typing.Optional[typing.Sequence[builtins.str]] = None, notes: typing.Optional[typing.Sequence[builtins.str]] = None, comments: typing.Optional[typing.Sequence[builtins.str]] = None, examples: typing.Optional[builtins.list[Example]] = None, in_subset: typing.Optional[typing.Sequence[builtins.str]] = None, from_schema: typing.Optional[builtins.str] = None, imported_from: typing.Optional[builtins.str] = None, source: typing.Optional[builtins.str] = None, in_language: typing.Optional[builtins.str] = None, see_also: typing.Optional[typing.Sequence[builtins.str]] = None, deprecated_element_has_exact_replacement: typing.Optional[builtins.str] = None, deprecated_element_has_possible_replacement: typing.Optional[builtins.str] = None, aliases: typing.Optional[typing.Sequence[builtins.str]] = None, structured_aliases: typing.Optional[builtins.list[StructuredAlias]] = None, mappings: typing.Optional[typing.Sequence[builtins.str]] = None, exact_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, close_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, related_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, narrow_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, broad_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, created_by: typing.Optional[builtins.str] = None, contributors: typing.Optional[typing.Sequence[builtins.str]] = None, created_on: typing.Optional[datetime.datetime] = None, last_updated_on: typing.Optional[datetime.datetime] = None, modified_by: typing.Optional[builtins.str] = None, status: typing.Optional[builtins.str] = None, rank: typing.Optional[builtins.int] = None, categories: typing.Optional[typing.Sequence[builtins.str]] = None, keywords: typing.Optional[typing.Sequence[builtins.str]] = None) -> SubsetDefinition: ...
 
+class TooManyAddedVertices(CrsError):
+    r"""
+    Splitting the long edges of the geometry would add more than MAX_ADDED_VERTICES vertices.
+    """
+    ...
+
 class TypeConflictError(RdfImportError):
     r"""
     A subject's rdf:type is not implied by its sesame:directType.
@@ -7516,6 +7568,12 @@ class UnitOfMeasure:
     def iec61360code(self, value: typing.Optional[builtins.str]) -> None: ...
     def __new__(cls, symbol: typing.Optional[builtins.str] = None, abbreviation: typing.Optional[builtins.str] = None, descriptive_name: typing.Optional[builtins.str] = None, exact_mappings: typing.Optional[typing.Sequence[builtins.str]] = None, ucum_code: typing.Optional[builtins.str] = None, derivation: typing.Optional[builtins.str] = None, has_quantity_kind: typing.Optional[builtins.str] = None, iec61360code: typing.Optional[builtins.str] = None) -> UnitOfMeasure: ...
 
+class UnknownCoordinateSystem(CrsError):
+    r"""
+    The value names a coordinate system not read here: an address other than CRS84 or Lambert 2008, an unclosed `<`, or EWKT (`SRID=…;`).
+    """
+    ...
+
 @typing.final
 class ValidationResult:
     @property
@@ -7693,6 +7751,40 @@ def export_turtle(instances: typing.Any, schema_view: SchemaView, writer: typing
     """
 
 def format_blame_map(value: asset360_rust.LinkMLInstance, blame_map: dict[int, asset360_rust.Asset360ChangeMeta]) -> builtins.str: ...
+
+def format_coordinate(value: builtins.float, decimals: builtins.int) -> builtins.str:
+    r"""
+    A coordinate rounded to ``decimals`` and written without trailing zeros,
+    exact ties away from zero, as :func:`format_wkt_literal` writes it:
+    ``format_coordinate(649999.125, 2) == "649999.13"``.
+    """
+
+def format_wkt_literal(body: builtins.str, address: builtins.str) -> builtins.str:
+    r"""
+    A WKT body written as a stored ``wktLiteral`` of the system ``address``
+    names.
+    
+    Coordinates are rounded without trailing zeros, exact ties away from
+    zero: Lambert 2008 to ``LAMBERT_DECIMALS`` with the address in front
+    (``<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)``),
+    CRS84 to ``DEGREE_DECIMALS`` as bare WKT. Separators are written ``, ``
+    and a keyword sits against its bracket: ``POINT(x y)``,
+    ``MULTIPOINT(x y, x y)``. Further ordinates (Z, M) are kept as written.
+    
+    Args:
+        body: WKT without address, its coordinates already in that system.
+        address: ``LAMBERT_2008_URI`` or ``CRS84_URI``.
+    
+    Returns:
+        The literal in the storage spelling.
+    
+    Raises:
+        UnknownCoordinateSystem: any other address.
+        LambertOutOfRange: a Lambert 2008 coordinate outside Belgium.
+        DegreesOutOfRange: a longitude outside -180..180 or a latitude
+            outside -90..90.
+        MalformedWkt: the body does not read as WKT.
+    """
 
 def get_all_classes_by_type_designator_and_schema(schemaview: asset360_rust.SchemaView, only_registered: builtins.bool = True, only_default: builtins.bool = True, managed_annotations: typing.Optional[typing.Sequence[builtins.str]] = None) -> dict[str, asset360_rust.ClassView]:
     r"""
@@ -8116,6 +8208,50 @@ def sparql_scope(query: builtins.str, schema_view: SchemaView, dataset: DatasetS
         ValueError: SPARQL parse error, unscoped query, SPARQL Update, or a
             query that reads more than one data graph (the message opens
             ``cross_data_graph``).
+    """
+
+def split_wkt_literal(value: builtins.str) -> tuple[typing.Optional[builtins.str], builtins.str]:
+    r"""
+    Split a GeoSPARQL ``wktLiteral`` value into its coordinate-system
+    address and its trimmed WKT body.
+    
+    Args:
+        value: ``"<address> WKT"`` or bare WKT.
+    
+    Returns:
+        ``(address, body)``: the address as written (``LAMBERT_2008_URI`` or
+        ``CRS84_URI``), or ``None`` for bare WKT, which is CRS84.
+    
+    Raises:
+        UnknownCoordinateSystem: any other address (compared exactly, so
+            ``< uri >`` with spaces names nothing), an unclosed ``<``, or
+            EWKT (``SRID=4326;POINT(…)``).
+    """
+
+def stored_wkt_in_crs84(value: builtins.str) -> builtins.str:
+    r"""
+    A stored GeoSPARQL ``wktLiteral`` value as a WKT body in CRS84 degrees,
+    longitude first, exactly as the SPARQL engine and the scoper convert it.
+    
+    A Lambert 2008 value is converted in full precision after splitting
+    every line and ring segment longer than ``MAX_SEGMENT_METRES`` into equal
+    pieces (points are never split). A CRS84 value, with or without its
+    address, comes back as written.
+    
+    Args:
+        value: the stored literal.
+    
+    Returns:
+        The WKT body in degrees, without address.
+    
+    Raises:
+        UnknownCoordinateSystem: see :func:`split_wkt_literal`.
+        LambertOutOfRange: a Lambert 2008 coordinate outside Belgium.
+        TooManyAddedVertices: splitting long edges would add more than
+            ``MAX_ADDED_VERTICES`` vertices.
+        MalformedWkt: the body does not open with a WKT geometry keyword, or
+            a coordinate tuple is not two or more numbers. The only error a
+            reader may skip rather than refuse.
     """
 
 def sum_as_string(a: builtins.int, b: builtins.int) -> builtins.str: ...

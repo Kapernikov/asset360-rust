@@ -108,6 +108,7 @@ pub fn runtime_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_json_batch, m)?)?;
     m.add_class::<PyForeignReference>()?;
     m.add_class::<PyConstraintSet>()?;
+    crate::crs::python::register(m)?;
     #[cfg(feature = "sparql-endpoint")]
     {
         m.add_function(wrap_pyfunction!(sparql_scope, m)?)?;

@@ -18,6 +18,9 @@
 //! `(`, `,` and `)` has its first two numbers converted and any further
 //! ordinates (Z, M) kept as written.
 
+#[cfg(feature = "python-bindings")]
+pub(crate) mod python;
+
 /// The address of CRS84, the default system of a `wktLiteral`.
 pub const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
 
