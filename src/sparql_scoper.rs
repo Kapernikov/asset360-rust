@@ -1061,11 +1061,11 @@ pub enum FilterCondition {
     /// `FILTER(geof:sfIntersects(?wkt, "..."^^geo:wktLiteral))` on a slot the
     /// broken-out column registry claims.
     ///
-    /// The WKT body, with a CRS84 prefix stripped. Only CRS84 lifts: `spargeo`
-    /// reads a geometry only from a `wktLiteral`/`geoJSONLiteral` in CRS84
-    /// and returns unbound otherwise, which makes the FILTER silently false —
-    /// so a lifted non-CRS84 geometry would answer rows on the statement
-    /// route where the engine answers none.
+    /// The WKT body in CRS84 degrees, address stripped. Only CRS84 and
+    /// Lambert 2008 lift: the engine reads a geometry only in those two and
+    /// returns unbound otherwise, which makes the FILTER silently false — so
+    /// a lifted geometry in any other system would answer rows on the
+    /// statement route where the engine answers none.
     ///
     /// `geof:area` and `geof:distance` are deliberately not here: they are
     /// geodesic in `spargeo` and planar in PostGIS on `geometry(4326)`, so the
@@ -1124,39 +1124,26 @@ pub(crate) const SF_INTERSECTS_IRI: &str =
 /// the engine answers none — the quietest possible route disagreement.
 pub(crate) const WKT_LITERAL_IRI: &str = "http://www.opengis.net/ont/geosparql#wktLiteral";
 
-/// The only coordinate reference system `spargeo` accepts a leading `<uri>`
-/// prefix for (`parse.rs::parse_wkt_literal`); any other CRS makes it return
-/// `None`. PostGIS transformed the stored value to 4326 on ingest and would
-/// happily match a different CRS's numbers as if they were already in it, so
-/// lifting one here would make the two routes disagree.
-const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
-
-/// The WKT body a `geof:sfIntersects` constant lifts as, or `None` for either
-/// of the two literal-shaped refusals `spargeo`'s own parser enforces
-/// (`parse.rs::extract_argument`, `parse_wkt_literal`): not typed exactly
+/// The CRS84 WKT body a `geof:sfIntersects` constant lifts as, or `None`
+/// for a literal the engine would not read either: not typed exactly
 /// `wktLiteral` (this also catches `geoJSONLiteral`, representable in
 /// principle via `ST_GeomFromGeoJSON` but out of scope here — declining
-/// leaves the engine answering it correctly), or prefixed with a CRS other
-/// than CRS84.
+/// leaves the engine answering it correctly), or prefixed with an address
+/// other than CRS84 or Lambert 2008 (EPSG:3812), the address compared
+/// exactly as `spargeo` compares it, or EWKT (`SRID=4326;POINT(…)`), which
+/// `spargeo` cannot parse.
 ///
-/// Mirrors `parse_wkt_literal`'s trim-then-strip-prefix exactly, short of the
-/// final `Geometry::try_from_wkt_str` — SQL, not this crate, is what
-/// validates the WKT syntax itself. The returned body is therefore
-/// CRS-stripped and trimmed, never re-validated as parseable WKT; the Python
-/// renderer consumes it verbatim.
+/// A CRS84 body comes back trimmed and as written, never re-validated as
+/// parseable WKT — SQL, not this crate, validates the syntax. A Lambert 2008
+/// body is converted to CRS84 degrees exactly as the engine converts it
+/// (full precision, long edges split first), since the PostGIS index columns
+/// are in degrees; one whose coordinates cannot be read declines. The
+/// Python renderer consumes the body verbatim.
 pub(crate) fn intersects_wkt_from_literal(literal: &spargebra::term::Literal) -> Option<String> {
     if literal.datatype().as_str() != WKT_LITERAL_IRI {
         return None;
     }
-    let mut value = literal.value().trim();
-    if let Some(rest) = value.strip_prefix('<') {
-        let (system, rest) = rest.split_once('>').unwrap_or((rest, ""));
-        if system != CRS84_URI {
-            return None;
-        }
-        value = rest.trim_start();
-    }
-    Some(value.to_owned())
+    crate::crs::wkt_body_in_crs84(literal.value()).ok()
 }
 
 /// Where a [`FilterCondition::Like`] puts its wildcards.
@@ -4278,8 +4265,8 @@ fn extract_equality_from_expr(
 /// lookup, one file over); that `(class_uri, slot_path)` pair has to be one
 /// the [`crate::sparql_columns`] registry claims a column for; the second
 /// argument has to be a literal [`intersects_wkt_from_literal`] accepts
-/// (typed `wktLiteral` in CRS84 — see its doc comment for the two ways a
-/// literal refuses).
+/// (typed `wktLiteral` in CRS84 or Lambert 2008 — see its doc comment for
+/// the ways a literal refuses).
 ///
 /// `optional_fields` is unused: unlike `!bound`, a geometry predicate over an
 /// absent optional slot is not a presence check with a different rendering —
@@ -6561,6 +6548,54 @@ classes:
                 wkt: box_wkt.to_owned()
             }],
         );
+        // A Lambert 2008 polygon reaches Python in CRS84 degrees, in full
+        // precision like the engine's own conversion. Expected corners from
+        // pyproj 3.8.0 (EPSG:3812 to EPSG:4258); the 200 m edges get no
+        // added vertices.
+        let lifted = path_conditions(
+            "SELECT ?s WHERE { ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+             ?g asset360:asWKT ?w . \
+             FILTER(geof:sfIntersects(?w, \
+             \"<http://www.opengis.net/def/crs/EPSG/0/3812> POLYGON((648700 670600, \
+             648900 670600, 648900 670800, 648700 670800, 648700 670600))\"^^geo:wktLiteral)) }",
+        );
+        let [FilterCondition::Intersects { wkt }] = &lifted[..] else {
+            panic!("a Lambert 2008 polygon lifts: {lifted:?}")
+        };
+        let corners: Vec<f64> = wkt
+            .trim_start_matches("POLYGON((")
+            .trim_end_matches("))")
+            .split([',', ' '])
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().unwrap())
+            .collect();
+        let proj = [
+            4.350_298_749_755_182,
+            50.845_801_388_364_336,
+            4.353_138_585_273_978,
+            50.845_801_569_899_25,
+            4.353_138_352_834_392,
+            50.847_599_486_781_84,
+            4.350_298_408_698_969,
+            50.847_599_305_240_08,
+            4.350_298_749_755_182,
+            50.845_801_388_364_336,
+        ];
+        assert_eq!(corners.len(), proj.len(), "{wkt}");
+        for (got, want) in corners.iter().zip(proj) {
+            assert!((got - want).abs() < 1e-10, "{wkt}");
+        }
+        // Spaces inside the address brackets make spargeo read no geometry,
+        // so the scoper must not lift it either.
+        assert!(
+            path_conditions(&format!(
+                "SELECT ?s WHERE {{ ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+                 ?g asset360:asWKT ?w . \
+                 FILTER(geof:sfIntersects(?w, \
+                 \"< http://www.opengis.net/def/crs/OGC/1.3/CRS84 > {box_wkt}\"^^geo:wktLiteral)) }}"
+            ))
+            .is_empty(),
+        );
         // An xsd:string makes spargeo return unbound, so the engine answers
         // no rows. Lifting it would make SQL answer rows instead -- the
         // quietest possible route disagreement.
@@ -6580,6 +6615,15 @@ classes:
                  ?g asset360:asWKT ?w . \
                  FILTER(geof:sfIntersects(?w, \
                  \"<http://www.opengis.net/def/crs/EPSG/0/31370> {box_wkt}\"^^geo:wktLiteral)) }}"
+            ))
+            .is_empty(),
+        );
+        // spargeo cannot parse EWKT, so it must not lift either.
+        assert!(
+            path_conditions(&format!(
+                "SELECT ?s WHERE {{ ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+                 ?g asset360:asWKT ?w . \
+                 FILTER(geof:sfIntersects(?w, \"SRID=4326;{box_wkt}\"^^geo:wktLiteral)) }}"
             ))
             .is_empty(),
         );

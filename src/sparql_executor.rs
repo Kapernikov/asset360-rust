@@ -252,16 +252,317 @@ impl SparqlAnswer {
 /// with whatever the pushdown learns to lift.
 ///
 /// A geometry argument is only read from a literal typed `geo:wktLiteral` or
-/// `geo:geoJSONLiteral`, and only in CRS84. A plain string yields no geometry,
-/// so the function returns unbound and the filter is false — silently. That is
-/// the failure mode to watch for when a geo query matches nothing.
+/// `geo:geoJSONLiteral`. A plain string yields no geometry, so the function
+/// returns unbound and the filter is false — silently. That is the failure
+/// mode to watch for when a geo query matches nothing.
+///
+/// `spargeo` itself reads only CRS84; every function is registered through
+/// [`lambert_aware`], which also reads Belgian Lambert 2008 (EPSG:3812).
 #[cfg(feature = "sparql-endpoint")]
 pub(crate) fn geosparql_evaluator() -> oxigraph::sparql::SparqlEvaluator {
     let mut evaluator = oxigraph::sparql::SparqlEvaluator::new();
     for (name, function) in spargeo::GEOSPARQL_EXTENSION_FUNCTIONS {
-        evaluator = evaluator.with_custom_function(name.into_owned(), function);
+        evaluator = evaluator
+            .with_custom_function(name.into_owned(), lambert_aware(name.as_str(), function));
     }
     evaluator
+}
+
+#[cfg(feature = "sparql-endpoint")]
+const GEOF: &str = "http://www.opengis.net/def/function/geosparql/";
+
+#[cfg(feature = "sparql-endpoint")]
+const GEO_JSON_LITERAL_IRI: &str = "http://www.opengis.net/ont/geosparql#geoJSONLiteral";
+
+/// The `spargeo` functions that answer with a `wktLiteral` geometry, by
+/// local name. All of them are planar, so they compute just as well on
+/// Lambert 2008 metres as on degrees.
+#[cfg(feature = "sparql-endpoint")]
+const GEOMETRY_ANSWERS: [&str; 7] = [
+    "centroid",
+    "convexHull",
+    "difference",
+    "envelope",
+    "intersection",
+    "symDifference",
+    "union",
+];
+
+/// How [`lambert_aware`] treats a function.
+#[cfg(feature = "sparql-endpoint")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeofKind {
+    /// `geof:getSRID`: answers the system of its argument.
+    GetSrid,
+    /// Answers with a geometry, in the system of the first argument.
+    GeometryAnswer,
+    /// `geof:asGeoJSON`: degrees, by RFC 7946.
+    AsGeoJson,
+    /// Everything else: predicates and measures, computed on degrees.
+    Degrees,
+}
+
+/// A `spargeo` function that also reads Lambert 2008 (EPSG:3812) WKT.
+///
+/// - When the first argument is Lambert 2008, a function answering with a
+///   geometry runs on Lambert 2008 coordinates (CRS84 arguments converted to
+///   metres) and answers a Lambert 2008 literal, X and Y rounded to 1 cm;
+///   `geof:getSRID` answers the Lambert 2008 address.
+/// - Otherwise every Lambert 2008 argument is converted to CRS84 degrees
+///   first, and the answer is `spargeo`'s own.
+///
+/// Arguments carry no address other than CRS84 or Lambert 2008 through
+/// unchanged, so `spargeo` refuses them as before. A Lambert 2008 body that
+/// cannot be read makes the function unbound, as an unreadable CRS84 body
+/// does.
+#[cfg(feature = "sparql-endpoint")]
+pub(crate) fn lambert_aware(
+    name: &str,
+    function: fn(&[oxrdf::Term]) -> Option<oxrdf::Term>,
+) -> impl Fn(&[oxrdf::Term]) -> Option<oxrdf::Term> + Send + Sync + 'static {
+    let local = name.strip_prefix(GEOF).unwrap_or(name);
+    let kind = if local == "getSRID" {
+        GeofKind::GetSrid
+    } else if local == "asGeoJSON" {
+        GeofKind::AsGeoJson
+    } else if GEOMETRY_ANSWERS.contains(&local) {
+        GeofKind::GeometryAnswer
+    } else {
+        GeofKind::Degrees
+    };
+    let converted = ConvertedArguments::default();
+    move |args: &[oxrdf::Term]| {
+        use crate::crs::Crs;
+        let first_is_lambert = args.first().and_then(wkt_crs) == Some(Crs::Lambert2008);
+        if first_is_lambert && kind == GeofKind::GeometryAnswer {
+            let args = args
+                .iter()
+                .map(|arg| converted.get(arg, Crs::Lambert2008))
+                .collect::<Option<Vec<_>>>()?;
+            return lambert_answer(function(&args)?);
+        }
+        // Every other function runs on degrees, even when all its
+        // arguments are Lambert 2008. The measures are geodesic and need
+        // degrees. The predicates could run on metres, but `sfIntersects`
+        // must answer what the SQL route answers, and that route compares
+        // degrees. The cost: a converted edge bends by up to a centimetre
+        // between its added vertices (`crs::MAX_SEGMENT_METRES`), so
+        // predicates that hinge on an exact shared boundary (`sfTouches`,
+        // `sfEquals`, `ehMeet`, `rcc8ec`, `rcc8tpp`, `rcc8tppi`) can answer
+        // differently than they would on the Lambert 2008 coordinates.
+        let answer = if args
+            .iter()
+            .any(|arg| wkt_crs(arg) == Some(Crs::Lambert2008))
+        {
+            let args = args
+                .iter()
+                .map(|arg| converted.get(arg, Crs::Crs84))
+                .collect::<Option<Vec<_>>>()?;
+            let answer = function(&args)?;
+            if first_is_lambert && kind == GeofKind::AsGeoJson {
+                round_geojson_answer(answer)?
+            } else {
+                answer
+            }
+        } else {
+            function(args)?
+        };
+        if first_is_lambert && kind == GeofKind::GetSrid {
+            return Some(
+                oxrdf::Literal::new_typed_literal(
+                    crate::crs::LAMBERT_2008_URI,
+                    oxrdf::vocab::xsd::ANY_URI,
+                )
+                .into(),
+            );
+        }
+        Some(answer)
+    }
+}
+
+/// Converted geometry arguments of one function within one query, by
+/// literal text, datatype and target system.
+///
+/// The search value of a FILTER is the same literal on every row; a
+/// Belgium-sized box gains about 2,000 vertices on each conversion. The
+/// first [`ConvertedArguments::ENTRIES`] distinct literals are kept, which
+/// always includes a constant seen on the first row; stored values, each
+/// different, stop being kept once it is full.
+#[cfg(feature = "sparql-endpoint")]
+#[derive(Default)]
+struct ConvertedArguments {
+    kept: std::sync::Mutex<
+        std::collections::HashMap<(String, String, crate::crs::Crs), Option<oxrdf::Term>>,
+    >,
+}
+
+#[cfg(feature = "sparql-endpoint")]
+impl ConvertedArguments {
+    const ENTRIES: usize = 64;
+
+    /// [`geometry_in`], remembered for literals.
+    fn get(&self, term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Term> {
+        let oxrdf::Term::Literal(literal) = term else {
+            return geometry_in(term, target);
+        };
+        let key = (
+            literal.value().to_owned(),
+            literal.datatype().as_str().to_owned(),
+            target,
+        );
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(answer) = kept.get(&key) {
+            return answer.clone();
+        }
+        let answer = geometry_in(term, target);
+        if kept.len() < Self::ENTRIES {
+            kept.insert(key, answer.clone());
+        }
+        answer
+    }
+}
+
+/// The system of a `wktLiteral` term; `None` for any other term or an
+/// unknown address.
+#[cfg(feature = "sparql-endpoint")]
+fn wkt_crs(term: &oxrdf::Term) -> Option<crate::crs::Crs> {
+    let oxrdf::Term::Literal(literal) = term else {
+        return None;
+    };
+    if literal.datatype().as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
+        return None;
+    }
+    crate::crs::split_wkt_literal(literal.value())
+        .ok()
+        .map(|(crs, _)| crs)
+}
+
+/// A geometry argument with its coordinates in `target`, as a literal
+/// `spargeo` reads: a bare WKT body (no address) or GeoJSON. Terms that are
+/// not geometry literals, and WKT under an unknown address, pass unchanged.
+/// `None` when coordinates cannot be read or converted. GeoJSON converted to
+/// Lambert 2008 gains no vertices on long edges, and its `bbox` stays in degrees.
+#[cfg(feature = "sparql-endpoint")]
+fn geometry_in(term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Term> {
+    use crate::crs::{Crs, convert_wkt_body, lon_lat_in_range, lon_lat_to_lambert2008};
+    let oxrdf::Term::Literal(literal) = term else {
+        return Some(term.clone());
+    };
+    let to_lambert =
+        |lon: f64, lat: f64| lon_lat_in_range(lon, lat).then(|| lon_lat_to_lambert2008(lon, lat));
+    let datatype = literal.datatype();
+    if datatype.as_str() == GEO_JSON_LITERAL_IRI {
+        // GeoJSON is always degrees.
+        return match target {
+            Crs::Crs84 => Some(term.clone()),
+            Crs::Lambert2008 => {
+                let value = map_geojson_positions(literal.value(), to_lambert)?;
+                Some(oxrdf::Literal::new_typed_literal(value, datatype.into_owned()).into())
+            }
+        };
+    }
+    if datatype.as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
+        return Some(term.clone());
+    }
+    let Ok((crs, body)) = crate::crs::split_wkt_literal(literal.value()) else {
+        return Some(term.clone());
+    };
+    if crs == Crs::Crs84 && target == Crs::Crs84 {
+        return Some(term.clone());
+    }
+    let body = convert_wkt_body(body, crs, target, None).ok()?;
+    Some(oxrdf::Literal::new_typed_literal(body, datatype.into_owned()).into())
+}
+
+/// A `geoJSONLiteral` answer with its positions rounded to 7 decimals
+/// (about 1 cm), so degrees converted from Lambert 2008 carry no
+/// conversion noise.
+#[cfg(feature = "sparql-endpoint")]
+fn round_geojson_answer(answer: oxrdf::Term) -> Option<oxrdf::Term> {
+    use crate::crs::{DEGREE_DECIMALS, round_to};
+    let oxrdf::Term::Literal(literal) = &answer else {
+        return Some(answer);
+    };
+    if literal.datatype().as_str() != GEO_JSON_LITERAL_IRI {
+        return Some(answer);
+    }
+    let value = map_geojson_positions(literal.value(), |a, b| {
+        Some((round_to(a, DEGREE_DECIMALS), round_to(b, DEGREE_DECIMALS)))
+    })?;
+    Some(oxrdf::Literal::new_typed_literal(value, literal.datatype().into_owned()).into())
+}
+
+/// A `spargeo` geometry answer computed on Lambert 2008 coordinates,
+/// relabelled from its CRS84 address to the Lambert 2008 one and rounded to
+/// 1 cm. Answers that are not WKT pass unchanged.
+#[cfg(feature = "sparql-endpoint")]
+fn lambert_answer(answer: oxrdf::Term) -> Option<oxrdf::Term> {
+    let oxrdf::Term::Literal(literal) = &answer else {
+        return Some(answer);
+    };
+    if literal.datatype().as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
+        return Some(answer);
+    }
+    let (_, body) = crate::crs::split_wkt_literal(literal.value()).ok()?;
+    let body = crate::crs::map_wkt_coordinates(
+        body,
+        |x, y| Some((x, y)),
+        Some(crate::crs::LAMBERT_DECIMALS),
+    )?;
+    Some(
+        oxrdf::Literal::new_typed_literal(
+            format!("<{}> {body}", crate::crs::LAMBERT_2008_URI),
+            literal.datatype().into_owned(),
+        )
+        .into(),
+    )
+}
+
+/// A GeoJSON text with every position's first two numbers replaced by
+/// `convert(first, second)`; further ordinates are kept. `None` for text that
+/// is not JSON or a position `convert` refuses.
+#[cfg(feature = "sparql-endpoint")]
+fn map_geojson_positions(
+    value: &str,
+    convert: impl Fn(f64, f64) -> Option<(f64, f64)>,
+) -> Option<String> {
+    fn walk(
+        value: &mut serde_json::Value,
+        convert: &impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Option<()> {
+        match value {
+            serde_json::Value::Array(items)
+                if items.len() >= 2 && items.iter().all(serde_json::Value::is_number) =>
+            {
+                let (a, b) = convert(items[0].as_f64()?, items[1].as_f64()?)?;
+                items[0] = serde_json::Number::from_f64(a)?.into();
+                items[1] = serde_json::Number::from_f64(b)?.into();
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, convert)?;
+                }
+            }
+            serde_json::Value::Object(members) => {
+                for (key, member) in members.iter_mut() {
+                    if matches!(
+                        key.as_str(),
+                        "coordinates" | "geometries" | "geometry" | "features"
+                    ) {
+                        walk(member, convert)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut json: serde_json::Value = serde_json::from_str(value).ok()?;
+    walk(&mut json, &convert)?;
+    Some(json.to_string())
 }
 
 /// Execute a SPARQL query against a set of LinkML instances.
@@ -2122,7 +2423,7 @@ classes:
     }
 
     /// The real `geof:sfIntersects`, called directly against two `wktLiteral`
-    /// terms built from plain WKT text -- the same function
+    /// terms built from plain WKT text -- the same wrapped function
     /// `geosparql_evaluator` wires into oxigraph, so `rendering_matches`'s
     /// `Intersects` arm can be checked against the engine's own answer rather
     /// than a hand-rolled approximation of one.
@@ -2143,7 +2444,7 @@ classes:
         let sf_intersects = spargeo::GEOSPARQL_EXTENSION_FUNCTIONS
             .iter()
             .find(|(name, _)| name.as_str() == crate::sparql_scoper::SF_INTERSECTS_IRI)
-            .map(|(_, function)| function)
+            .map(|(name, function)| super::lambert_aware(name.as_str(), *function))
             .expect("spargeo ships geof:sfIntersects");
         match sf_intersects(&[a, b]) {
             Some(spargebra::term::Term::Literal(result)) => result.value() == "true",
@@ -2879,6 +3180,118 @@ classes:
             ],
             "the inside point and the crossing line intersect the box; the outside point does not"
         );
+    }
+
+    /// A Lambert 2008 point near Brussels: PROJ's (pyproj 3.8.0) EPSG:3812
+    /// for longitude 4.3517, latitude 50.8467.
+    const LAMBERT_POINT: &str =
+        "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(648798.6954274337 670699.9504878691)";
+
+    /// Each binding of `?v` for `query` over `zones`.
+    fn answers(sv: &SchemaView, zones: &[&LinkMLInstance], query: &str) -> Vec<serde_json::Value> {
+        let answer = super::sparql_execute(
+            &format!("{PREFIX}{query}"),
+            zones,
+            sv,
+            crate::sparql_dataset::default_dataset(),
+            super::ExecuteLimits::default(),
+        )
+        .expect("query executes");
+        let parsed: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+        parsed["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["v"].clone())
+            .collect()
+    }
+
+    /// Stored Lambert 2008 data meets a CRS84 polygon: true around the
+    /// point, false beside it. A large Lambert 2008 box keeps its long
+    /// northern edge straight in Lambert 2008: a point 10 m inside it stays
+    /// inside, where converting only the corners would bend the edge about
+    /// 1.5 km south.
+    #[test]
+    fn sf_intersects_reads_lambert_2008() {
+        let sv = schema();
+        let intersects = |point: &str, polygon: &str| {
+            let point = zone(&sv, "https://data.infrabel.be/asset360/zone/p", point);
+            answers(
+                &sv,
+                &[&point],
+                &format!(
+                    r#"SELECT ?v WHERE {{
+                         ?v a asset360:Zone ; asset360:asWKT ?wkt .
+                         FILTER(geof:sfIntersects(?wkt, "{polygon}"^^geo:wktLiteral))
+                       }}"#
+                ),
+            )
+            .len()
+                == 1
+        };
+        assert!(intersects(
+            LAMBERT_POINT,
+            "POLYGON((4.35 50.845, 4.355 50.845, 4.355 50.85, 4.35 50.85, 4.35 50.845))"
+        ));
+        assert!(!intersects(
+            LAMBERT_POINT,
+            "POLYGON((4.36 50.845, 4.365 50.845, 4.365 50.85, 4.36 50.85, 4.36 50.845))"
+        ));
+
+        let large_box = "<http://www.opengis.net/def/crs/EPSG/0/3812> POLYGON((520000 520000, \
+                         780000 520000, 780000 740000, 520000 740000, 520000 520000))";
+        assert!(intersects(
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 739990)",
+            large_box
+        ));
+        assert!(!intersects(
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 740010)",
+            large_box
+        ));
+    }
+
+    /// A geometry answer comes back in Lambert 2008 when the first argument
+    /// was Lambert 2008, `getSRID` names Lambert 2008, and `asGeoJSON`
+    /// answers in degrees.
+    #[test]
+    fn lambert_2008_answers() {
+        let sv = schema();
+        let square = zone(
+            &sv,
+            "https://data.infrabel.be/asset360/zone/sq",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> \
+             POLYGON((648700 670600, 648900 670600, 648900 670800, 648700 670800, 648700 670600))",
+        );
+        let point = zone(
+            &sv,
+            "https://data.infrabel.be/asset360/zone/p",
+            LAMBERT_POINT,
+        );
+        let answer = |zone: &LinkMLInstance, function: &str| -> String {
+            let found = answers(
+                &sv,
+                &[zone],
+                &format!(
+                    "SELECT ?v WHERE {{ ?s asset360:asWKT ?wkt . BIND(geof:{function}(?wkt) AS ?v) }}"
+                ),
+            );
+            assert_eq!(found.len(), 1, "{function}: {found:?}");
+            found[0]["value"].as_str().unwrap().to_owned()
+        };
+
+        assert_eq!(
+            answer(&square, "centroid"),
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(648800 670700)"
+        );
+        assert_eq!(
+            answer(&square, "getSRID"),
+            "http://www.opengis.net/def/crs/EPSG/0/3812"
+        );
+
+        // Degrees, rounded to 7 decimals.
+        let geojson: serde_json::Value =
+            serde_json::from_str(&answer(&point, "asGeoJSON")).unwrap();
+        assert_eq!(geojson["coordinates"], serde_json::json!([4.3517, 50.8467]));
     }
 }
 

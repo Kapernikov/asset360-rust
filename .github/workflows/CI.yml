@@ -46,6 +46,8 @@ jobs:
         run: cargo build
       - name: Test
         run: cargo test
+      - name: Test the MiniJinja filters
+        run: cargo test --features minijinja-wasm --lib wasm::minijinja
 
   linux:
     if: ${{ github.event_name == 'release' }}

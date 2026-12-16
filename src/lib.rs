@@ -32,6 +32,7 @@ use crate::blame::{Asset360ChangeMeta, ChangeStage};
 pub mod backward_solver;
 pub mod blame;
 pub mod constraint_set;
+pub mod crs;
 pub mod foreign_references;
 pub mod forward_eval;
 pub mod predicate;
@@ -107,6 +108,7 @@ pub fn runtime_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_json_batch, m)?)?;
     m.add_class::<PyForeignReference>()?;
     m.add_class::<PyConstraintSet>()?;
+    crate::crs::python::register(m)?;
     #[cfg(feature = "sparql-endpoint")]
     {
         m.add_function(wrap_pyfunction!(sparql_scope, m)?)?;

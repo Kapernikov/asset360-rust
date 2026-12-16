@@ -275,10 +275,24 @@ fn create_js_callback(func: Function) -> impl Fn(&[Value]) -> Result<Value, Erro
     }
 }
 
-/// `wkt | wkt_point_coordinates` gives `{longitude, latitude}` of a WKT point
-/// in EPSG:4326 (`POINT(lon lat)`, optionally prefixed with `SRID=4326;`).
+/// `wkt | wkt_point_coordinates` gives the coordinates of a WKT point as
+/// `{longitude, latitude, x, y}`: CRS84 degrees and Belgian Lambert 2008
+/// (EPSG:3812) metres.
+///
+/// Reads a GeoSPARQL literal in Lambert 2008
+/// (`<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(x y)`) or in CRS84
+/// (`<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(lon lat)`, or
+/// `POINT(lon lat)` without address). EWKT (`SRID=…;POINT(…)`) is an error,
+/// and so is a Lambert 2008 point outside [`crate::crs::lambert_in_range`].
+/// The pair the point is written in comes back as written; the converted
+/// pair is rounded to 7 decimals for degrees and 2 for metres (about 1 cm).
+/// A pole has no `x` and `y`: the projection is undefined there.
 /// None, undefined or an empty string gives none; any other value is an error.
 fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
+    use crate::crs::{
+        Crs, DEGREE_DECIMALS, LAMBERT_DECIMALS, lambert2008_to_lon_lat, lon_lat_in_range,
+        lon_lat_to_lambert2008, round_to,
+    };
     if value.is_none() || value.is_undefined() {
         return Ok(Value::from(()));
     }
@@ -289,24 +303,39 @@ fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
     if raw.is_empty() {
         return Ok(Value::from(()));
     }
-    let (longitude, latitude) = parse_wgs84_wkt_point(raw).ok_or_else(|| invalid_wkt_point(raw))?;
+    let (crs, first, second) = parse_wkt_point(raw).ok_or_else(|| invalid_wkt_point(raw))?;
+    let (longitude, latitude, lambert) = match crs {
+        Crs::Crs84 => {
+            // The projection is undefined at the poles: no x and y there.
+            let lambert = lon_lat_in_range(first, second).then(|| {
+                let (x, y) = lon_lat_to_lambert2008(first, second);
+                (round_to(x, LAMBERT_DECIMALS), round_to(y, LAMBERT_DECIMALS))
+            });
+            (first, second, lambert)
+        }
+        Crs::Lambert2008 => {
+            let (longitude, latitude) = lambert2008_to_lon_lat(first, second);
+            (
+                round_to(longitude, DEGREE_DECIMALS),
+                round_to(latitude, DEGREE_DECIMALS),
+                Some((first, second)),
+            )
+        }
+    };
     let mut map = BTreeMap::new();
     map.insert("longitude".to_string(), Value::from(longitude));
     map.insert("latitude".to_string(), Value::from(latitude));
+    if let Some((x, y)) = lambert {
+        map.insert("x".to_string(), Value::from(x));
+        map.insert("y".to_string(), Value::from(y));
+    }
     Ok(Value::from(map))
 }
 
-fn parse_wgs84_wkt_point(raw: &str) -> Option<(f64, f64)> {
-    let geometry = match raw.split_once(';') {
-        Some((srid, geometry)) => {
-            let (key, code) = srid.trim().split_once('=')?;
-            if !key.trim().eq_ignore_ascii_case("SRID") || code.trim() != "4326" {
-                return None;
-            }
-            geometry.trim()
-        }
-        None => raw,
-    };
+/// The system and the two numbers of a WKT point, checked for range.
+fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
+    use crate::crs::{Crs, split_wkt_literal};
+    let (crs, geometry) = split_wkt_literal(raw).ok()?;
     let keyword = geometry.get(..5)?;
     if !keyword.eq_ignore_ascii_case("POINT") {
         return None;
@@ -314,21 +343,22 @@ fn parse_wgs84_wkt_point(raw: &str) -> Option<(f64, f64)> {
     let body = geometry[5..].trim();
     let inner = body.strip_prefix('(')?.strip_suffix(')')?;
     let mut parts = inner.split_whitespace();
-    let longitude: f64 = parts.next()?.parse().ok()?;
-    let latitude: f64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some()
-        || !(-180.0..=180.0).contains(&longitude)
-        || !(-90.0..=90.0).contains(&latitude)
-    {
+    let first: f64 = parts.next()?.parse().ok()?;
+    let second: f64 = parts.next()?.parse().ok()?;
+    let in_range = match crs {
+        Crs::Crs84 => (-180.0..=180.0).contains(&first) && (-90.0..=90.0).contains(&second),
+        Crs::Lambert2008 => crate::crs::lambert_in_range(first, second),
+    };
+    if parts.next().is_some() || !in_range {
         return None;
     }
-    Some((longitude, latitude))
+    Some((crs, first, second))
 }
 
 fn invalid_wkt_point(raw: &str) -> Error {
     Error::new(
         ErrorKind::InvalidOperation,
-        format!("wkt_point_coordinates: not a WKT point in EPSG:4326: {raw}"),
+        format!("wkt_point_coordinates: not a WKT point in CRS84 or EPSG:3812: {raw}"),
     )
 }
 
@@ -347,9 +377,9 @@ mod tests {
     #[test]
     fn reads_longitude_and_latitude_by_name() {
         for wkt in [
-            "SRID=4326;POINT(4.35 50.85)",
             "POINT(4.35 50.85)",
-            " srid=4326 ; point ( 4.35  50.85 ) ",
+            "<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(4.35 50.85)",
+            " point ( 4.35  50.85 ) ",
         ] {
             assert_eq!(
                 render(COORDINATES, Value::from(wkt)).unwrap(),
@@ -357,6 +387,46 @@ mod tests {
                 "{wkt}"
             );
         }
+    }
+
+    /// Expected values from pyproj 3.8.0: EPSG:4258 longitude 4.3517,
+    /// latitude 50.8467 is EPSG:3812 648798.6954274337, 670699.9504878691.
+    #[test]
+    fn reads_lambert_2008_and_adds_x_and_y() {
+        const ALL: &str = "{% set p = wkt | wkt_point_coordinates %}{{ p.longitude }} {{ p.latitude }} {{ p.x }} {{ p.y }}";
+        assert_eq!(
+            render(
+                ALL,
+                Value::from(
+                    "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(648798.6954274337 670699.9504878691)"
+                )
+            )
+            .unwrap(),
+            "4.3517 50.8467 648798.6954274337 670699.9504878691"
+        );
+        for wkt in [
+            "POINT(4.3517 50.8467)",
+            "<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(4.3517 50.8467)",
+        ] {
+            assert_eq!(
+                render(ALL, Value::from(wkt)).unwrap(),
+                "4.3517 50.8467 648798.7 670699.95",
+                "{wkt}"
+            );
+        }
+    }
+
+    /// A pole is a valid CRS84 point; Lambert 2008 has no x and y for it.
+    #[test]
+    fn a_pole_has_longitude_and_latitude_only() {
+        assert_eq!(
+            render(
+                "{% set p = wkt | wkt_point_coordinates %}{{ p.latitude }} {% if p.x is defined %}x{% else %}no x{% endif %}",
+                Value::from("POINT(0 90)")
+            )
+            .unwrap(),
+            "90.0 no x"
+        );
     }
 
     #[test]
@@ -378,7 +448,7 @@ mod tests {
         let out = env
             .render_str(
                 "{% set p = (gps | wkt_point_coordinates) or (kpm | wkt_point_coordinates) %}{{ p.latitude }}",
-                mj::context! { gps => Value::from(()), kpm => "SRID=4326;POINT(4.4 51.2)" },
+                mj::context! { gps => Value::from(()), kpm => "POINT(4.4 51.2)" },
             )
             .unwrap();
         assert_eq!(out, "51.2");
@@ -387,7 +457,11 @@ mod tests {
     #[test]
     fn malformed_or_other_crs_is_an_error() {
         for wkt in [
+            "SRID=4326;POINT(4.35 50.85)",
             "SRID=31370;POINT(150000 170000)",
+            "SRID=3812;POINT(650000 670000)",
+            "<http://www.opengis.net/def/crs/EPSG/0/31370> POINT(150000 170000)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 900000)",
             "POINT(150000 170000)",
             "POINT(4.35)",
             "POINT(4.35 50.85 12)",
