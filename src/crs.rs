@@ -405,6 +405,16 @@ fn rewrite_wkt(
         match segment.chars().next() {
             None => {}
             Some(first) if first.is_ascii_alphabetic() => {
+                if !segment.split_whitespace().all(|word| {
+                    WKT_KEYWORDS
+                        .iter()
+                        .chain(&["Z", "M", "ZM", "EMPTY"])
+                        .any(|keyword| keyword.eq_ignore_ascii_case(word))
+                }) {
+                    return Err(CrsError::MalformedWkt(format!(
+                        "`{segment}` is not a WKT keyword"
+                    )));
+                }
                 let name = segment.split_whitespace().next().unwrap_or_default();
                 keyword_is_line =
                     !name.eq_ignore_ascii_case("POINT") && !name.eq_ignore_ascii_case("MULTIPOINT");
@@ -414,12 +424,12 @@ fn rewrite_wkt(
                 let words: Vec<&str> = segment.split_whitespace().collect();
                 let tuple = words
                     .iter()
-                    .map(|word| word.parse::<f64>().ok())
+                    .map(|word| word.parse::<f64>().ok().filter(|value| value.is_finite()))
                     .collect::<Option<Vec<f64>>>()
                     .filter(|tuple| tuple.len() >= 2)
                     .ok_or_else(|| {
                         CrsError::MalformedWkt(format!(
-                            "`{segment}` is not a coordinate tuple of two or more numbers"
+                            "`{segment}` is not a coordinate tuple of two or more finite numbers"
                         ))
                     })?;
                 // The tuple itself is checked before anything is added
@@ -844,6 +854,10 @@ mod tests {
             "POINT(4 x)",
             "<http://www.opengis.net/def/crs/EPSG/0/3812> 650000 670000",
             "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(NaN 1)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(inf 670000)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> LINESTRING(650000 670000, abc def)",
+            "POINT(4 NaN)",
         ] {
             assert!(
                 matches!(
