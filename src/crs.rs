@@ -50,36 +50,198 @@ impl Crs {
 
     /// The system an address names, compared exactly as `spargeo` compares
     /// it: an address with spaces inside the brackets names nothing.
-    fn from_uri(uri: &str) -> Option<Self> {
+    pub fn from_uri(uri: &str) -> Option<Self> {
         match uri {
             CRS84_URI => Some(Crs::Crs84),
             LAMBERT_2008_URI => Some(Crs::Lambert2008),
             _ => None,
         }
     }
-}
 
-/// The coordinate system and the trimmed WKT body of a `wktLiteral` value.
-///
-/// No address means CRS84. `None` for an address of any other system, or an
-/// unclosed `<`.
-pub fn split_wkt_literal(value: &str) -> Option<(Crs, &str)> {
-    let value = value.trim();
-    match value.strip_prefix('<') {
-        Some(rest) => {
-            let (uri, body) = rest.split_once('>')?;
-            Some((Crs::from_uri(uri)?, body.trim()))
+    /// Decimals coordinates in this system are stored with (about 1 cm).
+    pub fn decimals(self) -> usize {
+        match self {
+            Crs::Crs84 => DEGREE_DECIMALS,
+            Crs::Lambert2008 => LAMBERT_DECIMALS,
         }
-        None => Some((Crs::Crs84, value)),
     }
 }
 
+/// Why a `wktLiteral` value or WKT body cannot be read or converted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrsError {
+    /// The value names a coordinate system not read here: an address other
+    /// than CRS84 or Lambert 2008, an unclosed `<`, or EWKT (`SRID=…;`).
+    UnknownSystem(String),
+    /// A Lambert 2008 coordinate outside [`lambert_in_range`].
+    LambertOutOfRange { x: f64, y: f64 },
+    /// A longitude, latitude pair outside the range the operation reads
+    /// ([`lon_lat_in_range`] for projecting).
+    DegreesOutOfRange { longitude: f64, latitude: f64 },
+    /// Splitting long edges would add more than [`MAX_ADDED_VERTICES`].
+    TooManyAddedVertices,
+    /// The body is not a WKT geometry: no geometry keyword in front, or a
+    /// coordinate tuple that is not two or more numbers.
+    MalformedWkt(String),
+}
+
+impl std::fmt::Display for CrsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CrsError::UnknownSystem(reason) | CrsError::MalformedWkt(reason) => f.write_str(reason),
+            CrsError::LambertOutOfRange { x, y } => write!(
+                f,
+                "Lambert 2008 coordinate ({x} {y}) is outside Belgium \
+                 (X {}..{}, Y {}..{} metres)",
+                LAMBERT_X_RANGE.start(),
+                LAMBERT_X_RANGE.end(),
+                LAMBERT_Y_RANGE.start(),
+                LAMBERT_Y_RANGE.end()
+            ),
+            CrsError::DegreesOutOfRange {
+                longitude,
+                latitude,
+            } => write!(
+                f,
+                "longitude, latitude ({longitude} {latitude}) is out of range"
+            ),
+            CrsError::TooManyAddedVertices => write!(
+                f,
+                "splitting long edges would add more than {MAX_ADDED_VERTICES} vertices"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CrsError {}
+
+/// The coordinate system and the trimmed WKT body of a `wktLiteral` value.
+///
+/// No address means CRS84. [`CrsError::UnknownSystem`] for an address of
+/// any other system, an unclosed `<`, or an EWKT body (`SRID=4326;POINT(…)`):
+/// `spargeo` reads no EWKT, so neither does anything built on this.
+pub fn split_wkt_literal(value: &str) -> Result<(Crs, &str), CrsError> {
+    let trimmed = value.trim();
+    let (crs, body) = match trimmed.strip_prefix('<') {
+        Some(rest) => {
+            let (uri, body) = rest.split_once('>').ok_or_else(|| {
+                CrsError::UnknownSystem(format!(
+                    "unclosed coordinate-system address in `{trimmed}`"
+                ))
+            })?;
+            let crs = Crs::from_uri(uri).ok_or_else(|| {
+                CrsError::UnknownSystem(format!("unknown coordinate-system address <{uri}>"))
+            })?;
+            (crs, body.trim())
+        }
+        None => (Crs::Crs84, trimmed),
+    };
+    if body
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SRID="))
+    {
+        return Err(CrsError::UnknownSystem(format!(
+            "EWKT names no GeoSPARQL coordinate system: `{trimmed}`"
+        )));
+    }
+    Ok((crs, body))
+}
+
 /// The WKT body of a `wktLiteral` value in CRS84 degrees, in full precision.
-/// A CRS84 body comes back as written. `None` for an unknown system or an
-/// unreadable Lambert 2008 body.
-pub fn wkt_body_in_crs84(value: &str) -> Option<String> {
+/// A CRS84 body comes back as written, not checked. An error for an unknown
+/// system or a Lambert 2008 body [`convert_wkt_body`] refuses.
+pub fn wkt_body_in_crs84(value: &str) -> Result<String, CrsError> {
     let (crs, body) = split_wkt_literal(value)?;
     convert_wkt_body(body, crs, Crs::Crs84, None)
+}
+
+/// The geometry keywords a stored WKT body may open with.
+const WKT_KEYWORDS: [&str; 7] = [
+    "POINT",
+    "LINESTRING",
+    "POLYGON",
+    "MULTIPOINT",
+    "MULTILINESTRING",
+    "MULTIPOLYGON",
+    "GEOMETRYCOLLECTION",
+];
+
+/// Whether `body` reads as WKT: it opens with a geometry keyword (any case)
+/// and every coordinate tuple is two or more numbers. Not a full WKT parser:
+/// unbalanced brackets, for one, pass.
+pub fn check_wkt_body(body: &str) -> Result<(), CrsError> {
+    let word_end = body
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(body.len());
+    let word = &body[..word_end];
+    if !WKT_KEYWORDS
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(word))
+    {
+        return Err(CrsError::MalformedWkt(format!(
+            "not a WKT geometry: `{body}`"
+        )));
+    }
+    rewrite_wkt(body, &mut |a, b| Ok((a, b)), None, None).map(drop)
+}
+
+/// A stored `wktLiteral` value as a CRS84 WKT body, exactly as the engine
+/// and the scoper convert it ([`wkt_body_in_crs84`]: full precision, long
+/// edges split, the Lambert 2008 range and the vertex budget enforced), and
+/// with the body checked to read as WKT ([`check_wkt_body`]), so a caller
+/// can tell a value it must refuse from malformed text it may skip.
+pub fn stored_wkt_in_crs84(value: &str) -> Result<String, CrsError> {
+    let (crs, body) = split_wkt_literal(value)?;
+    check_wkt_body(body)?;
+    convert_wkt_body(body, crs, Crs::Crs84, None)
+}
+
+/// A WKT body whose coordinates are in `crs`, written as `crs` is stored:
+/// coordinates rounded to [`Crs::decimals`] without trailing zeros (exact
+/// ties away from zero), Lambert 2008 with its address in front
+/// (`<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)`),
+/// CRS84 as bare WKT. Separators are written `, ` and a keyword sits
+/// directly against its bracket: `POINT(x y)`, `MULTIPOINT(x y, x y)`.
+///
+/// An error for a body that does not read as WKT, a Lambert 2008
+/// coordinate outside [`lambert_in_range`], or degrees outside -180..180,
+/// -90..90.
+pub fn format_wkt_literal(body: &str, crs: Crs) -> Result<String, CrsError> {
+    let body = body.trim();
+    check_wkt_body(body)?;
+    let formatted = match crs {
+        Crs::Lambert2008 => rewrite_wkt(
+            body,
+            &mut |x, y| {
+                if lambert_in_range(x, y) {
+                    Ok((x, y))
+                } else {
+                    Err(CrsError::LambertOutOfRange { x, y })
+                }
+            },
+            Some(LAMBERT_DECIMALS),
+            None,
+        )?,
+        Crs::Crs84 => rewrite_wkt(
+            body,
+            &mut |longitude, latitude| {
+                if (-180.0..=180.0).contains(&longitude) && (-90.0..=90.0).contains(&latitude) {
+                    Ok((longitude, latitude))
+                } else {
+                    Err(CrsError::DegreesOutOfRange {
+                        longitude,
+                        latitude,
+                    })
+                }
+            },
+            Some(DEGREE_DECIMALS),
+            None,
+        )?,
+    };
+    Ok(match crs {
+        Crs::Lambert2008 => format!("<{LAMBERT_2008_URI}> {formatted}"),
+        Crs::Crs84 => formatted,
+    })
 }
 
 /// The longest segment, in metres, a line or ring keeps when its WKT body is
@@ -115,24 +277,44 @@ const METRES_PER_DEGREE: f64 = 111_320.0;
 /// vertices so that no segment is longer than [`MAX_SEGMENT_METRES`] before
 /// converting. The same system gives the body back as written.
 ///
-/// `None` when the body cannot be read, a coordinate is out of range (a
+/// An error when the body cannot be read, a coordinate is out of range (a
 /// Lambert 2008 one outside [`lambert_in_range`], a CRS84 one outside
 /// [`lon_lat_in_range`]), or splitting would add more than
 /// [`MAX_ADDED_VERTICES`].
-pub fn convert_wkt_body(body: &str, from: Crs, to: Crs, decimals: Option<usize>) -> Option<String> {
+pub fn convert_wkt_body(
+    body: &str,
+    from: Crs,
+    to: Crs,
+    decimals: Option<usize>,
+) -> Result<String, CrsError> {
     // Saturates for an absurd length; the vertex budget then refuses it.
     let pieces = |metres: f64| ((metres / MAX_SEGMENT_METRES).ceil() as usize).max(1);
     match (from, to) {
-        (Crs::Crs84, Crs::Crs84) | (Crs::Lambert2008, Crs::Lambert2008) => Some(body.to_owned()),
+        (Crs::Crs84, Crs::Crs84) | (Crs::Lambert2008, Crs::Lambert2008) => Ok(body.to_owned()),
         (Crs::Lambert2008, Crs::Crs84) => rewrite_wkt(
             body,
-            &mut |x, y| lambert_in_range(x, y).then(|| lambert2008_to_lon_lat(x, y)),
+            &mut |x, y| {
+                if lambert_in_range(x, y) {
+                    Ok(lambert2008_to_lon_lat(x, y))
+                } else {
+                    Err(CrsError::LambertOutOfRange { x, y })
+                }
+            },
             decimals,
             Some(&|a: &[f64], b: &[f64]| pieces((b[0] - a[0]).hypot(b[1] - a[1]))),
         ),
         (Crs::Crs84, Crs::Lambert2008) => rewrite_wkt(
             body,
-            &mut |lon, lat| lon_lat_in_range(lon, lat).then(|| lon_lat_to_lambert2008(lon, lat)),
+            &mut |longitude, latitude| {
+                if lon_lat_in_range(longitude, latitude) {
+                    Ok(lon_lat_to_lambert2008(longitude, latitude))
+                } else {
+                    Err(CrsError::DegreesOutOfRange {
+                        longitude,
+                        latitude,
+                    })
+                }
+            },
             decimals,
             Some(&|a: &[f64], b: &[f64]| {
                 let mean_latitude = ((a[1] + b[1]) / 2.0).to_radians();
@@ -154,7 +336,13 @@ pub fn map_wkt_coordinates(
     mut convert: impl FnMut(f64, f64) -> Option<(f64, f64)>,
     decimals: Option<usize>,
 ) -> Option<String> {
-    rewrite_wkt(body, &mut convert, decimals, None)
+    rewrite_wkt(
+        body,
+        &mut |a, b| convert(a, b).ok_or_else(|| CrsError::MalformedWkt("tuple refused".to_owned())),
+        decimals,
+        None,
+    )
+    .ok()
 }
 
 /// How many pieces the segment between two tuples is split into.
@@ -163,14 +351,15 @@ type Pieces<'a> = &'a dyn Fn(&[f64], &[f64]) -> usize;
 /// [`map_wkt_coordinates`], with each segment of a line or ring split into
 /// `pieces(previous, next)` equal parts before converting. Point lists
 /// (`POINT`, `MULTIPOINT`) are never split. Interpolated tuples interpolate
-/// every ordinate, Z and M included. `None` once more than
+/// every ordinate, Z and M included. An error for a tuple that is not two
+/// or more numbers, a tuple `convert` refuses, or once more than
 /// [`MAX_ADDED_VERTICES`] would be added.
 fn rewrite_wkt(
     body: &str,
-    convert: &mut dyn FnMut(f64, f64) -> Option<(f64, f64)>,
+    convert: &mut dyn FnMut(f64, f64) -> Result<(f64, f64), CrsError>,
     decimals: Option<usize>,
     pieces: Option<Pieces<'_>>,
-) -> Option<String> {
+) -> Result<String, CrsError> {
     let mut out = String::with_capacity(body.len());
     // Per open bracket: whether its tuples form a line or ring.
     let mut open: Vec<bool> = Vec::new();
@@ -198,20 +387,23 @@ fn rewrite_wkt(
                 let tuple = words
                     .iter()
                     .map(|word| word.parse::<f64>().ok())
-                    .collect::<Option<Vec<f64>>>()?;
-                if tuple.len() < 2 {
-                    return None;
-                }
+                    .collect::<Option<Vec<f64>>>()
+                    .filter(|tuple| tuple.len() >= 2)
+                    .ok_or_else(|| {
+                        CrsError::MalformedWkt(format!(
+                            "`{segment}` is not a coordinate tuple of two or more numbers"
+                        ))
+                    })?;
                 // The tuple itself is checked before anything is added
                 // towards it.
                 let converted = convert(tuple[0], tuple[1])?;
                 let in_line = open.last().copied().unwrap_or(false);
                 if let (true, Some(pieces), Some(previous)) = (in_line, pieces, &previous) {
                     let count = pieces(previous, &tuple);
-                    added = added.checked_add(count - 1)?;
-                    if added > MAX_ADDED_VERTICES {
-                        return None;
-                    }
+                    added = added
+                        .checked_add(count - 1)
+                        .filter(|added| *added <= MAX_ADDED_VERTICES)
+                        .ok_or(CrsError::TooManyAddedVertices)?;
                     for step in 1..count {
                         let fraction = step as f64 / count as f64;
                         let between: Vec<f64> = previous
@@ -247,7 +439,7 @@ fn rewrite_wkt(
             _ => {}
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// One converted tuple: its two converted numbers, then any further
@@ -487,35 +679,66 @@ mod tests {
         assert!((lat - 50.797_815).abs() < MM_DEGREES);
     }
 
+    /// The reason of an unknown-system refusal.
+    fn unknown(result: Result<(Crs, &str), CrsError>) -> String {
+        match result {
+            Err(CrsError::UnknownSystem(reason)) => reason,
+            other => panic!("expected an unknown system, got {other:?}"),
+        }
+    }
+
     #[test]
     fn reads_the_address_in_front_of_the_shape() {
         assert_eq!(
             split_wkt_literal(" <http://www.opengis.net/def/crs/EPSG/0/3812> POINT(1 2) "),
-            Some((Crs::Lambert2008, "POINT(1 2)"))
+            Ok((Crs::Lambert2008, "POINT(1 2)"))
         );
         assert_eq!(
             split_wkt_literal("<http://www.opengis.net/def/crs/OGC/1.3/CRS84>POINT(4 50)"),
-            Some((Crs::Crs84, "POINT(4 50)"))
+            Ok((Crs::Crs84, "POINT(4 50)"))
         );
         assert_eq!(
             split_wkt_literal("POINT(4 50)"),
-            Some((Crs::Crs84, "POINT(4 50)"))
+            Ok((Crs::Crs84, "POINT(4 50)"))
         );
         // EPSG:4326 is latitude-first by definition; it is not CRS84.
         assert_eq!(
-            split_wkt_literal("<http://www.opengis.net/def/crs/EPSG/0/4326> POINT(4 50)"),
-            None
+            unknown(split_wkt_literal(
+                "<http://www.opengis.net/def/crs/EPSG/0/4326> POINT(4 50)"
+            )),
+            "unknown coordinate-system address <http://www.opengis.net/def/crs/EPSG/0/4326>"
         );
-        assert_eq!(
-            split_wkt_literal("<http://www.opengis.net/def/crs/EPSG/0/3812 POINT(1 2)"),
-            None
+        assert!(
+            unknown(split_wkt_literal(
+                "<http://www.opengis.net/def/crs/EPSG/0/3812 POINT(1 2)"
+            ))
+            .starts_with("unclosed coordinate-system address")
         );
         // `spargeo` compares the address exactly, so spaces inside the
         // brackets name no system here either.
-        assert_eq!(
-            split_wkt_literal("< http://www.opengis.net/def/crs/OGC/1.3/CRS84 > POINT(4 50)"),
-            None
-        );
+        unknown(split_wkt_literal(
+            "< http://www.opengis.net/def/crs/OGC/1.3/CRS84 > POINT(4 50)",
+        ));
+    }
+
+    /// `spargeo` cannot read EWKT, so neither the engine nor anything built
+    /// on the splitter reads it, with or without an address in front.
+    #[test]
+    fn refuses_ewkt() {
+        for value in [
+            "SRID=4326;POINT(4 50)",
+            " srid=4326;POINT(4 50)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> SRID=3812;POINT(650000 670000)",
+        ] {
+            assert!(
+                unknown(split_wkt_literal(value)).starts_with("EWKT"),
+                "{value}"
+            );
+            assert!(matches!(
+                stored_wkt_in_crs84(value),
+                Err(CrsError::UnknownSystem(_))
+            ));
+        }
     }
 
     #[test]
@@ -566,8 +789,97 @@ mod tests {
         assert!((lat - 50.840_412_437_913_685).abs() < MM_DEGREES, "{body}");
         assert_eq!(
             wkt_body_in_crs84("POINT(4.123456789 50.1)").as_deref(),
-            Some("POINT(4.123456789 50.1)")
+            Ok("POINT(4.123456789 50.1)")
         );
+    }
+
+    /// The stored-value reader converts as the engine does, and tells a
+    /// value to refuse from text that is not WKT.
+    #[test]
+    fn stored_values_convert_like_the_engine_or_say_why_not() {
+        let lambert = "<http://www.opengis.net/def/crs/EPSG/0/3812> \
+                       LINESTRING(650000 670000, 651200 670000)";
+        assert_eq!(stored_wkt_in_crs84(lambert), wkt_body_in_crs84(lambert));
+        assert_eq!(
+            numbers(&stored_wkt_in_crs84(lambert).unwrap()).len(),
+            8,
+            "1.2 km gains two vertices"
+        );
+        assert_eq!(
+            stored_wkt_in_crs84(" POINT(4.123456789 50.1) ").as_deref(),
+            Ok("POINT(4.123456789 50.1)")
+        );
+        for malformed in [
+            "",
+            "hello",
+            "POINTZ(1 2 3)",
+            "POINT(4 x)",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> 650000 670000",
+            "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000)",
+        ] {
+            assert!(
+                matches!(
+                    stored_wkt_in_crs84(malformed),
+                    Err(CrsError::MalformedWkt(_))
+                ),
+                "{malformed:?}: {:?}",
+                stored_wkt_in_crs84(malformed)
+            );
+        }
+        assert_eq!(
+            stored_wkt_in_crs84(
+                "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(650000 900000)"
+            ),
+            Err(CrsError::LambertOutOfRange {
+                x: 650_000.0,
+                y: 900_000.0
+            })
+        );
+        assert_eq!(
+            CrsError::LambertOutOfRange {
+                x: 650_000.0,
+                y: 900_000.0
+            }
+            .to_string(),
+            "Lambert 2008 coordinate (650000 900000) is outside Belgium \
+             (X 440000..860000, Y 470000..840000 metres)"
+        );
+    }
+
+    /// The storage spelling: 2 decimals and the address for Lambert 2008,
+    /// 7 decimals and bare WKT for CRS84.
+    #[test]
+    fn formats_literals_in_the_storage_spelling() {
+        assert_eq!(
+            format_wkt_literal("POINT (649999.719 670000.5449)", Crs::Lambert2008).as_deref(),
+            Ok("<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(649999.72 670000.54)")
+        );
+        assert_eq!(
+            format_wkt_literal(
+                "multipoint(4.123456789 50.1,-0.12890625 50.000000049)",
+                Crs::Crs84
+            )
+            .as_deref(),
+            Ok("multipoint(4.1234568 50.1, -0.1289063 50)")
+        );
+        assert_eq!(
+            format_wkt_literal("POINT(650000 900000)", Crs::Lambert2008),
+            Err(CrsError::LambertOutOfRange {
+                x: 650_000.0,
+                y: 900_000.0
+            })
+        );
+        assert!(matches!(
+            format_wkt_literal("POINT(4 91)", Crs::Crs84),
+            Err(CrsError::DegreesOutOfRange { .. })
+        ));
+        assert!(matches!(
+            format_wkt_literal(
+                "<http://www.opengis.net/def/crs/EPSG/0/3812> POINT(1 2)",
+                Crs::Lambert2008
+            ),
+            Err(CrsError::MalformedWkt(_))
+        ));
     }
 
     /// A 1.2 km edge becomes three pieces of 400 m; a point list never gets
@@ -605,11 +917,14 @@ mod tests {
         let lambert = Crs::Lambert2008;
         assert_eq!(
             convert_wkt_body("POLYGON((0 0, 9e9 0, 0 0))", lambert, Crs::Crs84, None),
-            None
+            Err(CrsError::LambertOutOfRange { x: 0.0, y: 0.0 })
         );
         assert_eq!(
             convert_wkt_body("POINT(650000 900000)", lambert, Crs::Crs84, None),
-            None
+            Err(CrsError::LambertOutOfRange {
+                x: 650_000.0,
+                y: 900_000.0
+            })
         );
         // Belgium's corners, in range, but edges going back and forth
         // across it until they would add more than the budget.
@@ -617,7 +932,10 @@ mod tests {
         let mut ring = vec![edge; 12];
         ring.push("440000 470000");
         let body = format!("LINESTRING({})", ring.join(", "));
-        assert_eq!(convert_wkt_body(&body, lambert, Crs::Crs84, None), None);
+        assert_eq!(
+            convert_wkt_body(&body, lambert, Crs::Crs84, None),
+            Err(CrsError::TooManyAddedVertices)
+        );
         // A whole-world degree edge is refused the same way.
         assert_eq!(
             convert_wkt_body(
@@ -626,8 +944,12 @@ mod tests {
                 lambert,
                 None
             ),
-            None
+            Err(CrsError::TooManyAddedVertices)
         );
+        assert!(matches!(
+            convert_wkt_body("POINT(4 90)", Crs::Crs84, lambert, None),
+            Err(CrsError::DegreesOutOfRange { .. })
+        ));
     }
 
     #[test]

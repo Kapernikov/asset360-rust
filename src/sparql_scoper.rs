@@ -1130,7 +1130,8 @@ pub(crate) const WKT_LITERAL_IRI: &str = "http://www.opengis.net/ont/geosparql#w
 /// principle via `ST_GeomFromGeoJSON` but out of scope here — declining
 /// leaves the engine answering it correctly), or prefixed with an address
 /// other than CRS84 or Lambert 2008 (EPSG:3812), the address compared
-/// exactly as `spargeo` compares it.
+/// exactly as `spargeo` compares it, or EWKT (`SRID=4326;POINT(…)`), which
+/// `spargeo` cannot parse.
 ///
 /// A CRS84 body comes back trimmed and as written, never re-validated as
 /// parseable WKT — SQL, not this crate, validates the syntax. A Lambert 2008
@@ -1142,7 +1143,7 @@ pub(crate) fn intersects_wkt_from_literal(literal: &spargebra::term::Literal) ->
     if literal.datatype().as_str() != WKT_LITERAL_IRI {
         return None;
     }
-    crate::crs::wkt_body_in_crs84(literal.value())
+    crate::crs::wkt_body_in_crs84(literal.value()).ok()
 }
 
 /// Where a [`FilterCondition::Like`] puts its wildcards.
@@ -6614,6 +6615,15 @@ classes:
                  ?g asset360:asWKT ?w . \
                  FILTER(geof:sfIntersects(?w, \
                  \"<http://www.opengis.net/def/crs/EPSG/0/31370> {box_wkt}\"^^geo:wktLiteral)) }}"
+            ))
+            .is_empty(),
+        );
+        // spargeo cannot parse EWKT, so it must not lift either.
+        assert!(
+            path_conditions(&format!(
+                "SELECT ?s WHERE {{ ?s a asset360:PostalCode ; asset360:hasGeometry ?g . \
+                 ?g asset360:asWKT ?w . \
+                 FILTER(geof:sfIntersects(?w, \"SRID=4326;{box_wkt}\"^^geo:wktLiteral)) }}"
             ))
             .is_empty(),
         );

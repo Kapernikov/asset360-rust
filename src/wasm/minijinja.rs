@@ -334,7 +334,7 @@ fn wkt_point_coordinates(value: Value) -> Result<Value, Error> {
 /// The system and the two numbers of a WKT point, checked for range.
 fn parse_wkt_point(raw: &str) -> Option<(crate::crs::Crs, f64, f64)> {
     use crate::crs::{Crs, split_wkt_literal};
-    let (crs, geometry) = split_wkt_literal(raw)?;
+    let (crs, geometry) = split_wkt_literal(raw).ok()?;
     let keyword = geometry.get(..5)?;
     if !keyword.eq_ignore_ascii_case("POINT") {
         return None;

@@ -440,7 +440,9 @@ fn wkt_crs(term: &oxrdf::Term) -> Option<crate::crs::Crs> {
     if literal.datatype().as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
         return None;
     }
-    crate::crs::split_wkt_literal(literal.value()).map(|(crs, _)| crs)
+    crate::crs::split_wkt_literal(literal.value())
+        .ok()
+        .map(|(crs, _)| crs)
 }
 
 /// A geometry argument with its coordinates in `target`, as a literal
@@ -469,13 +471,13 @@ fn geometry_in(term: &oxrdf::Term, target: crate::crs::Crs) -> Option<oxrdf::Ter
     if datatype.as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
         return Some(term.clone());
     }
-    let Some((crs, body)) = crate::crs::split_wkt_literal(literal.value()) else {
+    let Ok((crs, body)) = crate::crs::split_wkt_literal(literal.value()) else {
         return Some(term.clone());
     };
     if crs == Crs::Crs84 && target == Crs::Crs84 {
         return Some(term.clone());
     }
-    let body = convert_wkt_body(body, crs, target, None)?;
+    let body = convert_wkt_body(body, crs, target, None).ok()?;
     Some(oxrdf::Literal::new_typed_literal(body, datatype.into_owned()).into())
 }
 
@@ -508,7 +510,7 @@ fn lambert_answer(answer: oxrdf::Term) -> Option<oxrdf::Term> {
     if literal.datatype().as_str() != crate::sparql_scoper::WKT_LITERAL_IRI {
         return Some(answer);
     }
-    let (_, body) = crate::crs::split_wkt_literal(literal.value())?;
+    let (_, body) = crate::crs::split_wkt_literal(literal.value()).ok()?;
     let body = crate::crs::map_wkt_coordinates(
         body,
         |x, y| Some((x, y)),
