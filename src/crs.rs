@@ -264,9 +264,26 @@ fn write_tuple(out: &mut String, (a, b): (f64, f64), rest: &[String], decimals: 
 
 /// `value` rounded to `decimals`, without trailing zeros; full precision for
 /// `None`.
+///
+/// A value exactly halfway between two roundings goes away from zero, as
+/// DuckDB and the consolidator frontend round: 649999.125 to 2 decimals is
+/// 649999.13, -0.125 is -0.13. Every other value rounds to the nearer of the
+/// two, judged on its exact binary value, so 1.005 (stored just below
+/// 1.005) gives 1.
 pub fn format_number(value: f64, decimals: Option<usize>) -> String {
     let Some(decimals) = decimals else {
         return value.to_string();
+    };
+    // Rust's formatting rounds an exact tie to even. The next float away
+    // from zero is no longer a tie and rounds the same way as the tie should.
+    let value = if is_decimal_tie(value, decimals) {
+        if value > 0.0 {
+            value.next_up()
+        } else {
+            value.next_down()
+        }
+    } else {
+        value
     };
     let mut text = format!("{value:.decimals$}");
     if text.contains('.') {
@@ -279,7 +296,28 @@ pub fn format_number(value: f64, decimals: Option<usize>) -> String {
     text
 }
 
-/// `value` rounded to `decimals`.
+/// Whether `value` lies exactly halfway between two numbers of `decimals`
+/// decimals. Written as an odd integer times a power of two, the value is
+/// such a tie exactly when that power is `2^-(decimals + 1)`: times
+/// `10^decimals` it is then an odd number of halves.
+fn is_decimal_tie(value: f64, decimals: usize) -> bool {
+    if !value.is_finite() || value == 0.0 {
+        return false;
+    }
+    let bits = value.to_bits();
+    let biased_exponent = ((bits >> 52) & 0x7ff) as i64;
+    let fraction = bits & ((1 << 52) - 1);
+    let (mantissa, exponent) = if biased_exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), biased_exponent - 1075)
+    };
+    let odd_exponent = exponent + i64::from(mantissa.trailing_zeros());
+    i64::try_from(decimals).is_ok_and(|decimals| odd_exponent == -decimals - 1)
+}
+
+/// `value` rounded to `decimals`, ties away from zero as in
+/// [`format_number`].
 pub fn round_to(value: f64, decimals: usize) -> f64 {
     format_number(value, Some(decimals))
         .parse()
@@ -601,5 +639,24 @@ mod tests {
             round_to(4.368_752_611_705_384, DEGREE_DECIMALS),
             4.368_752_6
         );
+    }
+
+    /// Exact halfway values round away from zero, as DuckDB and the
+    /// frontend write them; everything else rounds to the nearer value of
+    /// its exact binary value.
+    #[test]
+    fn exact_ties_round_away_from_zero() {
+        assert_eq!(format_number(649_999.125, Some(2)), "649999.13");
+        assert_eq!(format_number(649_999.375, Some(2)), "649999.38");
+        assert_eq!(format_number(-0.125, Some(2)), "-0.13");
+        // A CRS84 tie at 7 decimals is an odd multiple of 2^-8.
+        assert_eq!(format_number(-0.128_906_25, Some(7)), "-0.1289063");
+        assert_eq!(format_number(4.128_906_25, Some(7)), "4.1289063");
+        // Near ties that are not exact ties: 649999.1249999999 lies below
+        // the tie, and 1.005 is stored as 1.00499999999999989...
+        assert_eq!(format_number(649_999.124_999_999_9, Some(2)), "649999.12");
+        assert_eq!(format_number(1.005, Some(2)), "1");
+        assert_eq!(format_number(-0.15, Some(1)), "-0.1");
+        assert_eq!(round_to(649_999.125, LAMBERT_DECIMALS), 649_999.13);
     }
 }
