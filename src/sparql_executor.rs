@@ -2001,6 +2001,66 @@ classes:
         assert!(answered.is_ok(), "{answered:?}");
     }
 
+    /// An `OPTIONAL` body is joined starting from what the preserved side
+    /// binds, not from the pattern that looks selective on its own. Up to
+    /// oxigraph 0.5.12 the body below started at `?cs :isReference true` and
+    /// read every section once per asset: 17 s on real data (#464, pepibru
+    /// GitLab; oxigraph PR 1733). Counts rows per plan node, not time.
+    #[test]
+    fn an_optional_body_is_not_rescanned_per_outer_row() {
+        use oxigraph::io::RdfFormat;
+        use oxigraph::sparql::QueryResults;
+        use std::fmt::Write as _;
+
+        const ASSETS: usize = 100;
+        let mut turtle = String::from("@prefix : <urn:t/> .\n");
+        for i in 0..ASSETS {
+            writeln!(
+                turtle,
+                ":a{i} a :Asset ; :hasSection :s{i} . \
+                 :s{i} :isReference true ; :onTrack :t{} . ",
+                i % 10
+            )
+            .unwrap();
+        }
+        for k in 0..10 {
+            writeln!(turtle, ":t{k} a :Track ; :name \"T{k}\" .").unwrap();
+        }
+        let store = oxigraph::store::Store::new().unwrap();
+        store
+            .load_from_reader(RdfFormat::Turtle, turtle.as_bytes())
+            .unwrap();
+
+        let query = "PREFIX : <urn:t/> SELECT * WHERE { ?a a :Asset . OPTIONAL { \
+                     ?a :hasSection ?cs . ?cs :isReference true ; :onTrack ?t . \
+                     ?t a :Track ; :name ?name } }";
+        let (results, explanation) = super::geosparql_evaluator()
+            .for_query(query.parse::<spargebra::Query>().unwrap())
+            .on_store(&store)
+            .compute_statistics()
+            .explain();
+        let QueryResults::Solutions(solutions) = results.unwrap() else {
+            panic!("expected solutions");
+        };
+        let rows: Vec<_> = solutions.map(Result::unwrap).collect();
+        assert_eq!(rows.len(), ASSETS);
+        assert!(rows.iter().all(|row| row.get("name").is_some()));
+
+        fn most_rows(node: &serde_json::Value) -> u64 {
+            let own = node["number of results"].as_u64().expect("a row count");
+            let children = node["children"].as_array().into_iter().flatten();
+            children.map(most_rows).fold(own, u64::max)
+        }
+        let mut json = Vec::new();
+        explanation.write_in_json(&mut json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let most = most_rows(&json["plan"]);
+        assert!(
+            most <= 2 * ASSETS as u64,
+            "a plan node read {most} rows for {ASSETS} assets: {json:#}"
+        );
+    }
+
     #[test]
     fn test_triple_limit_exceeded() {
         let sv = test_schema_view();

@@ -66,10 +66,14 @@ communication: assertive and informal. be a good sparring partner. disagree with
   these instructions need to have a bit of a "why" explainer too because they will be for a fresh codex session that doesn't know what was our intent with the change and why we did things the way we did.
 
 ## SPARQL engine dependencies
-- oxigraph 0.5.x pins `spargebra 0.4.7` and `oxrdf 0.3.4`, the same versions
-  this crate depends on directly. So the parsed algebra goes to oxigraph
+- oxigraph pins exact `spargebra` and `oxrdf` versions (0.5.14: `0.4.9` and
+  `0.3.6`), the same ones this crate resolves to directly. So the parsed algebra goes to oxigraph
   as-is (`From<spargebra::Query>`), and upstream's terms need no re-typing.
   Do not reintroduce a string round trip or a term conversion.
+- After bumping oxigraph, build wasm too (`cargo check --lib --target
+  wasm32-unknown-unknown --no-default-features --features minijinja-wasm`):
+  PR CI does not, only the release does. A new `rand` brings a new
+  `getrandom`, and the `getrandom_NN` shim in `Cargo.toml` has to follow it.
 - GeoSPARQL functions come from the `spargeo` crate, not oxigraph, and are
   registered on the evaluator. They read geometry **only** from literals
   typed `geo:wktLiteral` / `geo:geoJSONLiteral` — a plain `xsd:string` makes
